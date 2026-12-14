@@ -1,0 +1,383 @@
+diff --git a/extensions/feishu/src/identity-header.ts b/extensions/feishu/src/identity-header.ts
+index 06a9a1ae9..c44d21200 100644
+--- a/extensions/feishu/src/identity-header.ts
++++ b/extensions/feishu/src/identity-header.ts
+@@ -54,10 +54,22 @@ export function resolveCardHeader(
+   };
+ }
+ 
+-export function resolveCardNote(context: {
++export function resolveCardNote(selection: {
++  provider?: string;
+   model?: string;
+-  modelFull?: string;
++  thinkLevel?: string;
+ }): string | undefined {
+-  const model = (context.modelFull ?? context.model)?.split("/").at(-1)?.trim();
+-  return model && !/[<>\r\n]/u.test(model) ? model : undefined;
++  const provider = selection.provider?.trim();
++  const model = selection.model?.trim();
++  const prefix = provider && !/[<>\r\n]/u.test(provider) ? provider + "/" : "";
++  if (!model || model === prefix || /[<>\r\n]/u.test(model)) {
++    return undefined;
++  }
++  const effort = selection.thinkLevel?.trim();
++  return [
++    model.startsWith(prefix) ? model : prefix + model,
++    effort && !/[<>\r\n]/u.test(effort) ? effort : undefined,
++  ]
++    .filter(Boolean)
++    .join(" ");
+ }
+diff --git a/extensions/feishu/src/reply-dispatcher.model-wait.test.ts b/extensions/feishu/src/reply-dispatcher.model-wait.test.ts
+index b05fa51a1..484249da1 100644
+--- a/extensions/feishu/src/reply-dispatcher.model-wait.test.ts
++++ b/extensions/feishu/src/reply-dispatcher.model-wait.test.ts
+@@ -29,6 +29,7 @@ afterEach(() => {
+ it.each(["", "Earlier answer."])(
+   "retracts a model wait before fallback with prior text=%j",
+   async (previousText) => {
++    const notes: unknown[] = [];
+     const publishedTexts: unknown[] = [];
+     vi.spyOn(ssrfRuntime, "fetchWithSsrFGuard").mockImplementation(async ({ url, init }) => {
+       const path = new URL(url).pathname;
+@@ -36,6 +37,13 @@ it.each(["", "Earlier answer."])(
+         throw new Error("Expected a serialized Feishu request body");
+       }
+       const body: Record<string, unknown> = JSON.parse(init.body);
++      if (path.endsWith("/elements/note/content")) {
++        notes.push(body.content);
++      }
++      if (init.method === "PUT" && path.endsWith("/owned-model-wait-card")) {
++        const data = JSON.parse(init.body).card.data;
++        notes.push(JSON.parse(data).body.elements.at(-1).content);
++      }
+       if (path.endsWith("/elements/content/content")) {
+         publishedTexts.push(body.content);
+       }
+@@ -65,6 +73,9 @@ it.each(["", "Earlier answer."])(
+     });
+     const waitItem = { itemId: "wait", kind: "model-wait", suppressDurableProgress: true } as const;
+     try {
++      if (previousText) {
++        reply.onModelSelected?.({ provider: "initial", model: "test", thinkLevel: "high" });
++      }
+       await lifecycle.onReplyStart?.();
+       if (previousText) {
+         reply.onPartialReply?.({ text: previousText });
+@@ -91,6 +102,7 @@ it.each(["", "Earlier answer."])(
+         thinkLevel: undefined,
+       });
+       await vi.advanceTimersByTimeAsync(160);
++      expect(notes.at(-1)).toBe("<font color='grey'>openai/owned-fallback-model</font>");
+       if (previousText) {
+         expect(publishedTexts.at(-1)).toContain(previousText);
+         expect(publishedTexts.at(-1)).toContain("🔧 正在使用工具");
+diff --git a/extensions/feishu/src/reply-dispatcher.test.ts b/extensions/feishu/src/reply-dispatcher.test.ts
+index 001391dce..c7eebe10b 100644
+--- a/extensions/feishu/src/reply-dispatcher.test.ts
++++ b/extensions/feishu/src/reply-dispatcher.test.ts
+@@ -216,7 +216,7 @@ describe("createFeishuReplyDispatcher streaming behavior", () => {
+     );
+   });
+ 
+-  it("keeps card attribution on the selected-model prefix context", async () => {
++  it("uses the selected provider, model and explicit off effort on close", async () => {
+     const { result, options } = createDispatcherHarness();
+     expect(result.replyOptions.onReasoningStream).toBeUndefined();
+     expect(result.replyOptions.onReasoningEnd).toBeUndefined();
+@@ -230,10 +230,32 @@ describe("createFeishuReplyDispatcher streaming behavior", () => {
+     await delivery?.finalization;
+     expect(stream(0).credentials).toMatchObject({ httpTimeoutMs: 45_000 });
+     expect(stream(0).closeWithResult).toHaveBeenCalledWith("reply", {
+-      note: "gpt-5.6-luna",
++      note: "openai/gpt-5.6-luna off",
+     });
+   });
+ 
++  it.each([
++    ["vendor", "vendor/org/model-latest", "high", "vendor/org/model-latest high"],
++    ["vendor", "model", undefined, "vendor/model"],
++    ["", "model", "low", "model low"],
++    ["vendor", "", "high", undefined],
++    ["vendor", "<unsafe>", "high", undefined],
++  ] as const)(
++    "uses the current selection on static cards for %s/%s",
++    async (provider, model, thinkLevel, note) => {
++      resolveFeishuAccountMock.mockReturnValue(createReplyAccount("card", "off", "feishu"));
++      const { result, options } = createDispatcherHarness();
++      result.replyOptions.onModelSelected?.({
++        provider: "first",
++        model: "default",
++        thinkLevel: "medium",
++      });
++      result.replyOptions.onModelSelected?.({ provider, model, thinkLevel });
++      await options.final({ text: "answer" });
++      expectSend(sendStructuredCardFeishuMock, { note });
++    },
++  );
++
+   it.each(["reply_payload_sending", "message_sending"])(
+     "suppresses all pre-hook CardKit previews when %s is registered",
+     async (hookName) => {
+diff --git a/extensions/feishu/src/reply-dispatcher.ts b/extensions/feishu/src/reply-dispatcher.ts
+index 6700de364..e0f369a9a 100644
+--- a/extensions/feishu/src/reply-dispatcher.ts
++++ b/extensions/feishu/src/reply-dispatcher.ts
+@@ -177,7 +177,7 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+   };
+   const account = resolveFeishuRuntimeAccount({ cfg, accountId });
+   let typingState: TypingIndicatorState | null = null;
+-  // Reply text and card attribution share the same selected-model context.
++  let cardNote: string | undefined;
+   const { typingCallbacks, responsePrefix, responsePrefixContextProvider, onModelSelected } =
+     createChannelMessageReplyPipeline({
+       cfg,
+@@ -405,7 +405,6 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+       streaming = session;
+       try {
+         const cardHeader = resolveCardHeader(agentId, identity);
+-        const cardNote = resolveCardNote(responsePrefixContextProvider());
+         const streamingTarget = sendTarget
+           .replace(/^(feishu|lark):/i, "")
+           .replace(/^(chat|user|group|dm|open_id):/i, "")
+@@ -497,9 +496,8 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+           if (disposition === "discarded") {
+             closed = await streamingToClose.discard();
+           } else {
+-            const finalNote = resolveCardNote(responsePrefixContextProvider());
+             closed = await streamingToClose.closeWithResult(text, {
+-              note: finalNote,
++              note: cardNote,
+               ...(fold ? { progress: fold } : {}),
+             });
+           }
+@@ -607,7 +605,7 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+     preparedPostText?: boolean;
+   }): Promise<FeishuReplyDeliveryResult> => {
+     const header = paramsLocal.useCard ? resolveCardHeader(agentId, identity) : undefined;
+-    const note = paramsLocal.useCard ? resolveCardNote(responsePrefixContextProvider()) : undefined;
++    const note = paramsLocal.useCard ? cardNote : undefined;
+     const chunkSource = paramsLocal.useCard
+       ? paramsLocal.text
+       : materializeFeishuPostMarkdownSoftBreaks(
+@@ -1460,7 +1458,22 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+           activeFeishuReplySenders.delete(activeReplyKey);
+         }
+       },
+-      onModelSelected,
++      onModelSelected: (selection: Parameters<typeof onModelSelected>[0]) => {
++        onModelSelected(selection);
++        const next = resolveCardNote(selection);
++        if (next === cardNote) {
++          return;
++        }
++        cardNote = next;
++        const session = streaming;
++        if (session) {
++          const started = streamingStartPromise;
++          partialUpdateQueue = partialUpdateQueue.then(async () => {
++            await started;
++            await session.updateNote(cardNote);
++          });
++        }
++      },
+       disableBlockStreaming: !coreBlockStreamingEnabled,
+       suppressDefaultToolProgressMessages: liveCard || undefined,
+       suppressToolProgressMessages: liveCard || undefined,
+diff --git a/extensions/feishu/src/streaming-card.test.ts b/extensions/feishu/src/streaming-card.test.ts
+index bca8b76d9..e6b2b1653 100644
+--- a/extensions/feishu/src/streaming-card.test.ts
++++ b/extensions/feishu/src/streaming-card.test.ts
+@@ -22,7 +22,7 @@ type StreamingSessionState = {
+   sequence: number;
+   currentText: string;
+   sentText: string;
+-  hasNote: boolean;
++  note?: string;
+ };
+ 
+ type StreamingRequest = {
+@@ -97,7 +97,7 @@ function createActiveSession(
+     cardId: string;
+     messageId?: string;
+     text?: string;
+-    hasNote?: boolean;
++    note?: string;
+     lastUpdateTime?: number;
+     log?: (message: string) => void;
+   },
+@@ -118,7 +118,7 @@ function createActiveSession(
+     sequence: 1,
+     currentText: options.text ?? "",
+     sentText: options.text ?? "",
+-    hasNote: options.hasNote ?? false,
++    note: options.note,
+   };
+   internals.lastUpdateTime = options.lastUpdateTime ?? 0;
+   return session;
+@@ -726,7 +726,7 @@ describe("FeishuStreamingSession", () => {
+       {
+         cardId: "card_rejected_note_and_close",
+         text: "visible answer",
+-        hasNote: true,
++        note: "first model",
+       },
+       {
+         bodyErrors: {
+diff --git a/extensions/feishu/src/streaming-card.ts b/extensions/feishu/src/streaming-card.ts
+index 4308aad04..436e31ef4 100644
+--- a/extensions/feishu/src/streaming-card.ts
++++ b/extensions/feishu/src/streaming-card.ts
+@@ -34,8 +34,8 @@ type CardState = {
+   sequence: number;
+   currentText: string;
+   sentText: string;
+-  hasNote: boolean;
+-  hasIcon: boolean;
++  note?: string;
++  icon?: string;
+   header?: unknown;
+ };
+ 
+@@ -49,6 +49,11 @@ type StreamingStartOptions = {
+   note?: string;
+ };
+ 
++const streamingConfig = {
++  streaming_mode: true,
++  summary: { content: acknowledgement },
++  streaming_config: { print_frequency_ms: { default: 50 }, print_step: { default: 20 } },
++};
+ const STREAMING_UPDATE_THROTTLE_MS = 160;
+ const STREAMING_SIGNIFICANT_DELTA_CHARS = 18;
+ const FEISHU_STREAMING_TOKEN_DEFAULT_LIFETIME_SECONDS = 7200;
+@@ -239,11 +244,7 @@ export class FeishuStreamingSession {
+     const elements = cardElements({ text: acknowledgement, icon, note: options?.note });
+     const cardJson: Record<string, unknown> = {
+       schema: "2.0",
+-      config: {
+-        streaming_mode: true,
+-        summary: { content: acknowledgement },
+-        streaming_config: { print_frequency_ms: { default: 50 }, print_step: { default: 20 } },
+-      },
++      config: streamingConfig,
+       body: { elements },
+     };
+     if (options?.header) {
+@@ -304,8 +305,8 @@ export class FeishuStreamingSession {
+       sequence: 1,
+       currentText: "",
+       sentText: "",
+-      hasNote: Boolean(options?.note),
+-      hasIcon: Boolean(icon),
++      note: options?.note,
++      icon,
+       header: cardJson.header,
+     };
+     this.log?.(`Started streaming: cardId=${cardId}${messageId ? `, messageId=${messageId}` : ""}`);
+@@ -461,8 +462,58 @@ export class FeishuStreamingSession {
+     await this.flushPendingUpdate();
+   }
+ 
++  updateNote(note: string | undefined): Promise<void> {
++    this.queue = this.queue
++      .then(async () => {
++        const state = this.state;
++        if (!state || this.closed || state.note === note) {
++          return;
++        }
++        if (state.note && note) {
++          await this.updateNoteContent(note);
++        } else {
++          const card = {
++            schema: "2.0",
++            config: streamingConfig,
++            header: state.header,
++            body: {
++              elements: cardElements({
++                text: state.sentText || acknowledgement,
++                icon: state.icon,
++                note,
++              }),
++            },
++          };
++          await this.replaceCard(state, card, "live-card");
++        }
++        state.note = note;
++      })
++      .catch((error: unknown) => this.log?.(`Note update failed: ${String(error)}`));
++    return this.queue;
++  }
++
++  private async replaceCard(state: CardState, card: object, operation: "live-card" | "final-card") {
++    state.sequence++;
++    await this.requestCardKit(
++      `/${state.cardId}`,
++      operation,
++      "PUT",
++      () => ({
++        card: { type: "card_json", data: JSON.stringify(card) },
++        sequence: state.sequence,
++        uuid: `f_${state.cardId}_${state.sequence}`,
++      }),
++      (response, context) =>
++        assertSuccessfulCardKitResponse(
++          response,
++          context,
++          operation === "final-card" ? "Finalize card" : "Update live card",
++        ),
++    );
++  }
++
+   private async updateNoteContent(note: string): Promise<void> {
+-    if (!this.state || !this.state.hasNote) {
++    if (!this.state || !this.state.note) {
+       return;
+     }
+     // Token failures propagate; only the note request itself is best effort.
+@@ -477,7 +528,7 @@ export class FeishuStreamingSession {
+         uuid: `n_${this.state!.cardId}_${sequence}`,
+       }),
+       token,
+-    ).catch((e: unknown) => this.log?.(`Note update failed: ${String(e)}`));
++    );
+   }
+ 
+   async closeWithResult(
+@@ -513,9 +564,11 @@ export class FeishuStreamingSession {
+     }
+ 
+     const rebuild =
+-      this.state.hasIcon || options?.progress || (options?.note && !this.state.hasNote);
+-    if (!rebuild && options?.note) {
+-      await this.updateNoteContent(options.note);
++      this.state.icon || options?.progress || Boolean(options?.note) !== Boolean(this.state.note);
++    if (!rebuild && options?.note && options.note !== this.state.note) {
++      await this.updateNoteContent(options.note).catch((e: unknown) =>
++        this.log?.(`Note update failed: ${String(e)}`),
++      );
+     }
+ 
+     // A rejected final write must not advertise content that CardKit never accepted.
+@@ -558,19 +611,7 @@ export class FeishuStreamingSession {
+           },
+         };
+         try {
+-          state.sequence++;
+-          await this.requestCardKit(
+-            `/${state.cardId}`,
+-            "final-card",
+-            "PUT",
+-            () => ({
+-              card: { type: "card_json", data: JSON.stringify(card) },
+-              sequence: state.sequence,
+-              uuid: `f_${state.cardId}_${state.sequence}`,
+-            }),
+-            (response, context) =>
+-              assertSuccessfulCardKitResponse(response, context, "Finalize card"),
+-          );
++          await this.replaceCard(state, card, "final-card");
+           state.sentText = text;
+           visibleContentSent = Boolean(text.trim());
+           finalWriteError = undefined;
