@@ -1,0 +1,167 @@
+diff --git a/src/live-reply.ts b/src/live-reply.ts
+index cc4e5c0..9f38d6d 100644
+--- a/src/live-reply.ts
++++ b/src/live-reply.ts
+@@ -11,6 +11,7 @@ type Transport = {
+   streamId: string;
+   runtime: Parameters<typeof sendWeComReply>[0]["runtime"];
+   enabled: boolean;
++  receivedAt?: number;
+ };
+ 
+ // Per connection, per destination. Count refreshes conservatively as sends.
+@@ -33,7 +34,8 @@ function delayFor(client: WSClient, chat: string, final: boolean) {
+ 
+ export class LiveReply {
+   private readonly progress = new Progress();
+-  private readonly started = Date.now();
++  private readonly started: number;
++  private terminal = "";
+   private readonly prefix: string;
+   private readonly chat: string;
+   private model = "";
+@@ -51,6 +53,7 @@ export class LiveReply {
+   private controller = new AbortController();
+   private constructor(private transport: Transport) {
+     const { frame, enabled } = transport;
++    this.started = transport.receivedAt ?? Date.now();
+     const body = frame.body!;
+     this.prefix = triggerQuote(body);
+     this.chat = body.chatid || body.from.userid;
+@@ -93,6 +96,31 @@ export class LiveReply {
+       onModelSelected: (value: Selection) => {
+         this.model = modelFooter(value);
+       },
++      onAgentRunTerminalOutcome: (outcome: string) => {
++        if (outcome === "failed") this.terminal = "未能完成本次处理。";
++        if (outcome === "aborted" && !this.terminal) this.terminal = "已取消。";
++      },
++      // A deferred turn can be routed back by core outside the original dispatcher.
++      // This hook is scoped to that turn's origin. Never consult a latest-chat cache.
++      prepareQueuedOriginReply: (payload: {
++        text?: string;
++        isReasoning?: boolean;
++        isError?: boolean;
++      }) => {
++        if (
++          !payload.text ||
++          !this.prefix ||
++          payload.isReasoning ||
++          payload.text.startsWith(this.prefix)
++        )
++          return payload;
++        const text = payload.isError ? "未能完成本次处理。" : payload.text;
++        const decorated = this.prefix + text + "\n\n" + this.footer();
++        return {
++          ...payload,
++          text: Buffer.byteLength(decorated) <= 20480 ? decorated : this.prefix + text,
++        };
++      },
+     };
+   }
+   private schedule() {
+@@ -217,27 +245,41 @@ export class LiveReply {
+     this.controller.abort();
+     return completion;
+   }
++  private footer() {
++    return [duration(Date.now() - this.started), this.model && "---\n\n> " + this.model]
++      .filter(Boolean)
++      .join("\n\n");
++  }
+   finish(answer: string, notice = "") {
+     if (this.done) return this.done;
+     clearTimeout(this.scheduled);
+     clearTimeout(this.expiry);
+     const history = this.progress.history();
+-    const body = answer.trim();
++    if (this.terminal && !notice.includes(this.terminal))
++      notice = [notice, this.terminal].filter(Boolean).join("\n");
++    const body = (
++      this.prefix && answer.startsWith(this.prefix) ? answer.slice(this.prefix.length) : answer
++    ).trim();
+     const retained = (!body || notice) && !body.startsWith(history) ? history : "";
+     const content = [
+       retained,
+       !body && this.question,
+       body,
+       notice,
+-      !body && !notice && !history ? "已收到。" : "",
+-      duration(Date.now() - this.started),
+-      this.model && "---\n\n> " + this.model,
++      !body && !notice && !history && !this.question ? "已收到。" : "",
+     ]
+       .filter(Boolean)
+       .join("\n\n");
++    const footer = "\n\n" + this.footer();
++    const chunks = pages(content, this.prefix);
++    const last = chunks.pop()!;
++    if (Buffer.byteLength(last + footer) > 20480) {
++      const chars = Array.from(last.slice(this.prefix.length));
++      const tail = chars.splice(-Math.min(300, Math.floor(chars.length / 2))).join("");
++      chunks.push(this.prefix + chars.join(""), this.prefix + tail + footer);
++    } else chunks.push(last + footer);
+     this.done = this.busy
+       .then(async () => {
+-        const chunks = pages(content, this.prefix);
+         if (!this.activeOnly && (await this.closeStream(chunks[0]))) chunks.shift();
+         for (const chunk of chunks) {
+           const { wsClient } = this.transport;
+diff --git a/src/monitor.js b/src/monitor.js
+index d2a6a7d..ed05cec 100644
+--- a/src/monitor.js
++++ b/src/monitor.js
+@@ -147,6 +147,7 @@ function buildMessageContext(frame, account, config, text, mediaList, quoteConte
+         SessionKey: route.sessionKey,
+         AccountId: route.accountId,
+         ChatType: chatType,
++        ChatId: chatId,
+         ConversationLabel: fromLabel,
+         Timestamp: Date.now(),
+         Provider: CHANNEL_ID,
+@@ -280,8 +281,8 @@ async function routeAndDispatchMessage(params) {
+     const notice = [
+         failed && "未能完成本次处理。",
+         ...state.mediaFailures,
+-        !state.accumulatedText && state.hasTemplateCard && "卡片已发送。",
+-        !state.accumulatedText && state.hasMedia && !state.mediaFailures.length && "文件已发送。",
++        !state.accumulatedText && state.hasTemplateCard && "卡片消息已发送。",
++        !state.accumulatedText && state.hasMedia && !state.mediaFailures.length && "文件已发送，请查收。",
+     ].filter(Boolean).join("\n");
+     await reply.finish(state.accumulatedText, notice);
+ }
+@@ -293,6 +294,7 @@ async function routeAndDispatchMessage(params) {
+  * 返回一个可用于防抖缓冲的 entry，或 null（消息被过滤/跳过时）。
+  */
+ async function prepareWeComMessage(params) {
++    const receivedAt = Date.now();
+     const { frame, account, config, runtime, wsClient } = params;
+     const body = frame.body;
+     const chatId = body.chatid || body.from.userid;
+@@ -342,7 +344,7 @@ async function prepareWeComMessage(params) {
+         return null;
+     }
+     // Acknowledge after policy checks but before download or per-chat queueing.
+-    const live = params.begin(frame);
++    const live = params.begin(frame, receivedAt);
+     if (!live) return null;
+     const { reply, release } = live;
+     // Step 4: 下载并保存图片和文件
+@@ -463,7 +465,7 @@ export async function monitorWeComProvider(options) {
+         });
+         const active = new Set();
+         const recent = new Map();
+-        function begin(frame) {
++        function begin(frame, receivedAt) {
+             if (abortSignal?.aborted || cleanedUp) return;
+             const { body, headers } = frame;
+             const now = Date.now();
+@@ -476,7 +478,7 @@ export async function monitorWeComProvider(options) {
+             recent.set(key, now);
+             if (recent.size > 4096) recent.delete(recent.keys().next().value);
+             const streamId = generateReqId("stream");
+-            const reply = LiveReply.begin({ frame, streamId, wsClient, runtime, enabled: account.sendThinkingMessage ?? true });
++            const reply = LiveReply.begin({ frame, receivedAt, streamId, wsClient, runtime, enabled: account.sendThinkingMessage ?? true });
+             active.add(reply);
+             return { reply, streamId, release: () => active.delete(reply) };
+         }
