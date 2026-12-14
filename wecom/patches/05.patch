@@ -1,0 +1,46 @@
+diff --git a/src/live-reply.ts b/src/live-reply.ts
+index 6c7dfa6..48ff9bb 100644
+--- a/src/live-reply.ts
++++ b/src/live-reply.ts
+@@ -88,9 +88,8 @@ export class LiveReply {
+       suppressToolProgressMessages: true,
+       onItemEvent: event,
+       onToolStart: (item: Parameters<Progress["push"]>[0]) => event({ ...item, kind: "tool" }),
+-      onModelSelected: ({ model }: { model: string }) => {
+-        const id = model?.split("/").at(-1);
+-        if (id && /^[a-z0-9][a-z0-9._:+-]{0,99}$/iu.test(id)) this.model = id;
++      onModelSelected: (value: Selection) => {
++        this.model = modelFooter(value);
+       },
+     };
+   }
+@@ -195,7 +194,7 @@ export class LiveReply {
+       notice,
+       !body && !notice && !history ? "已收到。" : "",
+       duration(Date.now() - this.started),
+-      this.model,
++      this.model && "---\n\n> " + this.model,
+     ]
+       .filter(Boolean)
+       .join("\n\n");
+@@ -220,3 +219,20 @@ export class LiveReply {
+     return this.done;
+   }
+ }
++
++type Selection = { provider?: string; model?: string; thinkLevel?: string };
++export function modelFooter({ provider, model, thinkLevel }: Selection) {
++  const id = model?.trim();
++  if (!id || !/^[a-z0-9][a-z0-9._:+/-]{0,149}$/iu.test(id)) return "";
++  const safe = (s?: string) =>
++    s && /^[a-z0-9][a-z0-9._+-]{0,60}$/iu.test(s.trim()) ? s.trim() : "";
++  const source = safe(provider);
++  let name = id;
++  if (source) {
++    while (name.toLowerCase().startsWith(source.toLowerCase() + "/"))
++      name = name.slice(source.length + 1);
++    if (!name) return "";
++    name = source + "/" + name;
++  }
++  return [name, safe(thinkLevel)].filter(Boolean).join(" ");
++}
