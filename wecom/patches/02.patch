@@ -1,0 +1,228 @@
+diff --git a/src/live-reply.ts b/src/live-reply.ts
+new file mode 100644
+index 0000000..4620af2
+--- /dev/null
++++ b/src/live-reply.ts
+@@ -0,0 +1,222 @@
++import type { WSClient, WsFrame } from "@wecom/aibot-node-sdk";
++import type { MessageBody } from "../dist/src/message-parser.js";
++import { sendWeComReply, StreamExpiredError } from "../dist/src/message-sender.js";
++import { withTimeout } from "../dist/src/timeout.js";
++import { Progress, triggerQuote, duration, pages } from "./display.js";
++import { setTimeout as sleep } from "node:timers/promises";
++
++type Transport = {
++  wsClient: WSClient;
++  frame: WsFrame<MessageBody>;
++  streamId: string;
++  runtime: Parameters<typeof sendWeComReply>[0]["runtime"];
++  enabled: boolean;
++};
++
++// Per connection, per destination. Count refreshes conservatively as sends.
++// Leave headroom for terminal text, attachments and cards.
++const quotas = new WeakMap<WSClient, Map<string, number[]>>();
++function delayFor(client: WSClient, chat: string, final: boolean) {
++  const now = Date.now();
++  const chats = quotas.get(client) ?? new Map<string, number[]>();
++  quotas.set(client, chats);
++  const sends = (chats.get(chat) ?? []).filter((t) => t > now - 3600000);
++  const delay = Math.max(
++    0,
++    (sends.at(final ? -30 : -24) ?? -60000) + 60001 - now,
++    (sends.at(final ? -1000 : -850) ?? -3600000) + 3600001 - now,
++  );
++  if (!delay) sends.push(now);
++  chats.set(chat, sends);
++  return delay;
++}
++
++export class LiveReply {
++  private readonly progress = new Progress();
++  private readonly started = Date.now();
++  private readonly prefix: string;
++  private readonly chat: string;
++  private model = "";
++  private nextAt = 0;
++  private previous = "";
++  private busy: Promise<void> = Promise.resolve();
++  private scheduled?: NodeJS.Timeout;
++  private expiry?: NodeJS.Timeout;
++  private activeOnly: boolean;
++  private done?: Promise<void>;
++  private pending = false;
++  private sending = false;
++  private readonly enabled: boolean;
++  private controller = new AbortController();
++  private constructor(private transport: Transport) {
++    const { frame, enabled } = transport;
++    const body = frame.body!;
++    this.prefix = triggerQuote(body);
++    this.chat = body.chatid || body.from.userid;
++    this.activeOnly = body.msgtype === "event";
++    this.enabled = enabled && !this.activeOnly;
++  }
++  static begin(transport: Transport) {
++    const reply = new LiveReply(transport);
++    if (reply.enabled) {
++      reply.flush();
++      // WeCom freezes a stream after ten minutes. Leave room for ACKs/retries.
++      reply.expiry = setTimeout(() => reply.rollover(), 570000);
++      reply.expiry.unref();
++    }
++    return reply;
++  }
++  get closed() {
++    return !!this.done;
++  }
++  get options() {
++    const event = (item: Parameters<Progress["push"]>[0]) => {
++      if (!this.closed && this.enabled && this.progress.push(item)) {
++        this.pending = true;
++        this.schedule();
++      }
++      return false;
++    };
++    return {
++      abortSignal: this.controller.signal,
++      disableBlockStreaming: true,
++      commentaryProgressEnabled: this.enabled,
++      commentaryPayloadsEnabled: this.enabled,
++      shouldDeliverCommentaryPayloads: () => false,
++      preserveProgressCallbackStartOrder: true,
++      suppressDefaultToolProgressMessages: true,
++      suppressToolProgressMessages: true,
++      onItemEvent: event,
++      onToolStart: (item: Parameters<Progress["push"]>[0]) => event({ ...item, kind: "tool" }),
++      onModelSelected: ({ model }: { model: string }) => {
++        const id = model?.split("/").at(-1);
++        if (id && /^[a-z0-9][a-z0-9._:+-]{0,99}$/iu.test(id)) this.model = id;
++      },
++    };
++  }
++  private schedule() {
++    if (!this.pending || this.scheduled || this.sending || this.closed || this.activeOnly) return;
++    this.scheduled = setTimeout(
++      () => {
++        this.scheduled = undefined;
++        this.flush();
++      },
++      Math.max(0, this.nextAt - Date.now()),
++    );
++    this.scheduled.unref();
++  }
++  private flush() {
++    if (this.closed || this.activeOnly) return;
++    this.pending = false;
++    const text = this.progress.preview(this.prefix);
++    if (text === this.previous) return;
++    const delay = delayFor(this.transport.wsClient, this.chat, false);
++    if (delay) {
++      this.nextAt = Date.now() + delay;
++      this.pending = true;
++      this.schedule();
++      return;
++    }
++    this.sending = true;
++    this.nextAt = Date.now() + 400;
++    this.busy = this.send(text, false)
++      .then(() => {
++        this.previous = text;
++      })
++      .catch((err) => {
++        if (err instanceof StreamExpiredError) this.activeOnly = true;
++        else {
++          this.pending = true;
++          this.nextAt = Date.now() + 3500;
++          this.transport.runtime.error?.("[wecom-live] preview unavailable, retrying latest state");
++        }
++      })
++      .finally(() => {
++        this.sending = false;
++        this.schedule();
++      });
++  }
++  private async send(text: string, finish: boolean) {
++    const { wsClient, frame, runtime, streamId } = this.transport;
++    await sendWeComReply({ wsClient, frame, runtime, streamId, text, finish });
++  }
++  private async reserve() {
++    let wait;
++    while ((wait = delayFor(this.transport.wsClient, this.chat, true)) > 0) {
++      if (wait > 61000) throw new Error("hourly chat limit");
++      await sleep(wait);
++    }
++  }
++  private async closeStream(text: string) {
++    for (let attempt = 0; attempt < 3; attempt++) {
++      if (attempt) await sleep(attempt === 1 ? 750 : 3000);
++      try {
++        await this.reserve();
++        await this.send(text, true);
++        return true;
++      } catch (error) {
++        if (
++          error instanceof StreamExpiredError ||
++          (error as { errcode?: number })?.errcode === 846605
++        )
++          return false;
++        if (attempt === 2) throw error;
++      }
++    }
++    return false;
++  }
++  private rollover() {
++    if (this.closed || this.activeOnly) return;
++    this.activeOnly = true;
++    clearTimeout(this.scheduled);
++    const message = [this.progress.history(), "本条实时更新已结束，结果将另行发送。"]
++      .filter(Boolean)
++      .join("\n\n");
++    this.busy = this.busy
++      .then(() => this.closeStream(pages(message, this.prefix).at(-1)!))
++      .then(() => {})
++      .catch(() => this.transport.runtime.error?.("[wecom-live] stream rollover failed"));
++  }
++  cancel() {
++    const completion = this.finish("", "已取消。");
++    this.controller.abort();
++    return completion;
++  }
++  finish(answer: string, notice = "") {
++    if (this.done) return this.done;
++    clearTimeout(this.scheduled);
++    clearTimeout(this.expiry);
++    const history = this.progress.history();
++    const body = answer.trim();
++    const retained = (!body || notice) && !body.startsWith(history) ? history : "";
++    const content = [
++      retained,
++      body,
++      notice,
++      !body && !notice && !history ? "已收到。" : "",
++      duration(Date.now() - this.started),
++      this.model,
++    ]
++      .filter(Boolean)
++      .join("\n\n");
++    this.done = this.busy
++      .then(async () => {
++        const chunks = pages(content, this.prefix);
++        if (!this.activeOnly && (await this.closeStream(chunks[0]))) chunks.shift();
++        for (const chunk of chunks) {
++          const { wsClient } = this.transport;
++          for (let i = 0; i < 8 && !wsClient.isConnected; i++) await sleep(500);
++          if (!wsClient.isConnected) throw new Error("disconnected");
++          await this.reserve();
++          // No idempotency token on proactive sends. Never replay an ambiguous ACK.
++          await withTimeout(
++            wsClient.sendMessage(this.chat, { msgtype: "markdown", markdown: { content: chunk } }),
++            15000,
++          );
++        }
++        this.transport.runtime.log?.("[wecom-live] settled");
++      })
++      .catch(() => this.transport.runtime.error?.("[wecom-live] terminal delivery failed"));
++    return this.done;
++  }
++}
