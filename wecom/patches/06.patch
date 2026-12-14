@@ -1,0 +1,62 @@
+diff --git a/src/monitor.js b/src/monitor.js
+index 8c4b210..7774717 100644
+--- a/src/monitor.js
++++ b/src/monitor.js
+@@ -183,14 +183,16 @@ async function sendMediaBatch(ctx, mediaUrls) {
+             mediaUrl,
+             chatId,
+             mediaLocalRoots,
+-            log: (...args) => runtime.log?.(...args),
+-            errorLog: (...args) => runtime.error?.(...args),
+         });
+         if (result.ok) {
+             state.hasMedia = true;
+         }
+         else {
+-            state.hasMediaFailed = true;
++            const reason = result.error?.includes("LocalMediaAccessError")
++                ? "没有权限访问该文件。"
++                : result.rejectReason?.includes("20MB") ? "文件超过 20MB 限制。"
++                : "未获得发送确认。";
++            state.mediaFailures.push("文件发送失败，" + reason);
+             runtime.error?.("[wecom-live] media delivery failed");
+         }
+     }
+@@ -226,6 +228,7 @@ async function routeAndDispatchMessage(params) {
+             cfg: config,
+             replyOptions: reply.options,
+             dispatcherOptions: {
++                onReplyStart: async () => {}, // already acknowledged before media preparation
+                 deliver: async (payload, info) => {
+                     if (reply.closed || payload.isReasoning) return;
+                     if (payload.isError) {
+@@ -247,7 +250,7 @@ async function routeAndDispatchMessage(params) {
+                     if (fresh.length) {
+                         fresh.forEach(url => sentMedia.add(url));
+                         try { await sendMediaBatch(ctx, fresh); }
+-                        catch { state.hasMediaFailed = true; }
++                        catch { state.mediaFailures.push("文件发送失败，请检查文件访问权限。"); }
+                     }
+                 },
+                 onError: () => { failed = true; },
+@@ -270,9 +273,9 @@ async function routeAndDispatchMessage(params) {
+     }
+     const notice = [
+         failed && "未能完成本次处理。",
+-        state.hasMediaFailed && "部分文件未能发送，请检查大小和访问权限。",
++        ...state.mediaFailures,
+         !state.accumulatedText && state.hasTemplateCard && "卡片已发送。",
+-        !state.accumulatedText && state.hasMedia && "文件已发送。",
++        !state.accumulatedText && state.hasMedia && !state.mediaFailures.length && "文件已发送。",
+     ].filter(Boolean).join("\n");
+     await reply.finish(state.accumulatedText, notice);
+ }
+@@ -391,7 +394,7 @@ async function processWeComMessageNow(entry) {
+     const { frame, account, config, runtime, wsClient, text, mediaList, quoteContent, messageId, chatId, reqId, } = entry;
+     const { reply, streamId, release } = entry.live;
+     if (reply.closed) return release();
+-    const state = { accumulatedText: "", streamId };
++    const state = { accumulatedText: "", streamId, mediaFailures: [] };
+     try {
+         setReqIdForChat(chatId, reqId, account.accountId);
+         setMessageState(messageId, state);
