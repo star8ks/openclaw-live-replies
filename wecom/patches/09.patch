@@ -1,0 +1,240 @@
+diff --git a/src/chat-queue.js b/src/chat-queue.js
+index 9fb3b3a..6bcad88 100644
+--- a/src/chat-queue.js
++++ b/src/chat-queue.js
+@@ -9,26 +9,68 @@ export function buildQueueKey(accountId, chatId) {
+     return `${accountId}:${chatId}`;
+ }
+ /**
+- * 检查指定会话是否有正在处理的任务
++ * 检查指定会话是否有尚未被核心接管的任务
+  */
+ export function hasActiveTask(key) {
+     return chatQueues.has(key);
+ }
+ /**
+- * 将任务加入串行队列
++ * 将任务加入按核心接管边界释放的串行准入队列
+  *
+- * 如果队列中已有任务（status="queued"），新任务会排队等待；
+- * 如果队列为空（status="immediate"），任务立即执行。
++ * 如果队列中已有尚未被核心接管的任务（status="queued"），新任务会排队等待；
++ * 如果队列为空（status="immediate"），任务立即执行。核心接管后，agent run
++ * 可以继续执行，而下一条消息可以进入核心处理 active-run 策略。
+  *
+- * 即使前一个任务失败，后续任务仍会继续执行（.then(task, task)）。
++ * 即使前一个任务在接管前失败，后续任务仍会继续执行。
+  */
+ export function enqueueWeComChatTask(params) {
+     const { accountId, chatId, task } = params;
+     const key = buildQueueKey(accountId, chatId);
+     const prev = chatQueues.get(key) ?? Promise.resolve();
+     const status = chatQueues.has(key) ? "queued" : "immediate";
+-    // continue queue even if previous task failed
+-    const next = prev.then(task, task);
++    let resolveTask;
++    let rejectTask;
++    const taskCompletion = new Promise((resolve, reject) => {
++        resolveTask = resolve;
++        rejectTask = reject;
++    });
++    // The returned promise remains observable without producing an unhandled
++    // rejection when fire-and-forget call sites intentionally ignore it.
++    void taskCompletion.catch(() => undefined);
++    const runUntilAdopted = async () => {
++        let released = false;
++        let release;
++        const adopted = new Promise((resolve) => {
++            release = () => {
++                if (released)
++                    return;
++                released = true;
++                resolve();
++            };
++        });
++        const turnAdoptionLifecycle = {
++            admission: "exclusive",
++            onAdopted: release,
++            onDeferred: release,
++            onAbandoned: release,
++        };
++        // Core adopts the inbound turn before the agent run completes. Release this
++        // transport lane at that boundary so an ask_user answer or reset command can
++        // enter core while the adopted turn is still waiting. Settlement is the
++        // fallback for failures that happen before core can adopt the turn.
++        void Promise.resolve()
++            .then(() => task(turnAdoptionLifecycle))
++            .then(() => {
++            resolveTask();
++            release();
++        }, (error) => {
++            rejectTask(error);
++            release();
++        });
++        await adopted;
++    };
++    // Continue the admission queue even if the previous task failed.
++    const next = prev.then(runUntilAdopted, runUntilAdopted);
+     chatQueues.set(key, next);
+     const cleanup = () => {
+         // 只有当前任务仍是队列末尾时才清理，避免误删后续任务
+@@ -37,7 +79,7 @@ export function enqueueWeComChatTask(params) {
+         }
+     };
+     next.then(cleanup, cleanup);
+-    return { status, promise: next };
++    return { status, promise: taskCompletion };
+ }
+ /** @internal 测试专用：重置所有队列状态 */
+ export function _resetChatQueueState() {
+diff --git a/src/live-reply.ts b/src/live-reply.ts
+index 48ff9bb..cc4e5c0 100644
+--- a/src/live-reply.ts
++++ b/src/live-reply.ts
+@@ -45,6 +45,7 @@ export class LiveReply {
+   private activeOnly: boolean;
+   private done?: Promise<void>;
+   private pending = false;
++  private question = "";
+   private sending = false;
+   private readonly enabled: boolean;
+   private controller = new AbortController();
+@@ -72,6 +73,7 @@ export class LiveReply {
+   get options() {
+     const event = (item: Parameters<Progress["push"]>[0]) => {
+       if (!this.closed && this.enabled && this.progress.push(item)) {
++        if (item.kind === "preamble" || item.phase === "start") this.question = "";
+         this.pending = true;
+         this.schedule();
+       }
+@@ -94,6 +96,7 @@ export class LiveReply {
+     };
+   }
+   private schedule() {
++    if (this.question) return;
+     if (!this.pending || this.scheduled || this.sending || this.closed || this.activeOnly) return;
+     this.scheduled = setTimeout(
+       () => {
+@@ -139,6 +142,39 @@ export class LiveReply {
+     const { wsClient, frame, runtime, streamId } = this.transport;
+     await sendWeComReply({ wsClient, frame, runtime, streamId, text, finish });
+   }
++  // Only host-designated user prompts are eligible. Never claim an answer here.
++  // Let core check the pending question, requester, channel and account.
++  async ask(prompt: string) {
++    clearTimeout(this.scheduled);
++    this.scheduled = undefined;
++    this.question = prompt;
++    const publish = this.busy.then(async () => {
++      const text = this.prefix + prompt;
++      if (Buffer.byteLength(text) > 20480) throw new Error("Question exceeds stream budget");
++      await this.reserve();
++      if (!this.activeOnly) {
++        try {
++          await this.send(text, false);
++          return;
++        } catch (error) {
++          if (!(error instanceof StreamExpiredError)) throw error;
++        }
++        this.activeOnly = true;
++        await this.reserve();
++      }
++      await withTimeout(
++        this.transport.wsClient.sendMessage(this.chat, {
++          msgtype: "markdown",
++          markdown: { content: text },
++        }),
++        15000,
++      );
++    });
++    this.busy = publish.catch(() => {
++      this.question = "";
++    });
++    await publish;
++  }
+   private async reserve() {
+     let wait;
+     while ((wait = delayFor(this.transport.wsClient, this.chat, true)) > 0) {
+@@ -168,7 +204,7 @@ export class LiveReply {
+     if (this.closed || this.activeOnly) return;
+     this.activeOnly = true;
+     clearTimeout(this.scheduled);
+-    const message = [this.progress.history(), "本条实时更新已结束，结果将另行发送。"]
++    const message = [this.progress.history(), this.question, "本条实时更新已结束，结果将另行发送。"]
+       .filter(Boolean)
+       .join("\n\n");
+     this.busy = this.busy
+@@ -190,6 +226,7 @@ export class LiveReply {
+     const retained = (!body || notice) && !body.startsWith(history) ? history : "";
+     const content = [
+       retained,
++      !body && this.question,
+       body,
+       notice,
+       !body && !notice && !history ? "已收到。" : "",
+diff --git a/src/monitor.js b/src/monitor.js
+index a33141d..d2a6a7d 100644
+--- a/src/monitor.js
++++ b/src/monitor.js
+@@ -226,11 +226,17 @@ async function routeAndDispatchMessage(params) {
+         await core.channel.reply.dispatchReplyWithBufferedBlockDispatcher({
+             ctx: ctxPayload,
+             cfg: config,
+-            replyOptions: reply.options,
++            replyOptions: { ...reply.options, turnAdoptionLifecycle: params.turnAdoptionLifecycle },
+             dispatcherOptions: {
+                 onReplyStart: async () => {}, // already acknowledged before media preparation
+                 deliver: async (payload, info) => {
+                     if (reply.closed || payload.isReasoning) return;
++                    if (payload.channelData?.askUser?.questionId && !payload.isError) {
++                        const prompt = stripReasoningTagsFromText(payload.text || "", { mode: "strict", trim: "both" });
++                        if (!prompt) throw new Error("Empty question");
++                        await reply.ask(prompt);
++                        return;
++                    }
+                     if (payload.isError) {
+                         failed = true;
+                         return;
+@@ -390,7 +396,7 @@ async function prepareWeComMessage(params) {
+  * 接收解析后的消息数据，执行初始化状态、发送 thinking、路由到核心。
+  * 同一会话中的消息通过串行队列保证按序执行。
+  */
+-async function processWeComMessageNow(entry) {
++async function processWeComMessageNow(entry, turnAdoptionLifecycle) {
+     const { frame, account, config, runtime, wsClient, text, mediaList, quoteContent, messageId, chatId, reqId, } = entry;
+     const { reply, streamId, release } = entry.live;
+     if (reply.closed) return release();
+@@ -399,7 +405,7 @@ async function processWeComMessageNow(entry) {
+         setReqIdForChat(chatId, reqId, account.accountId);
+         setMessageState(messageId, state);
+         const context = buildMessageContext(frame, account, config, text, mediaList, quoteContent, runtime);
+-        await routeAndDispatchMessage({ ...context, config, account, wsClient, frame, state, runtime, reply });
++        await routeAndDispatchMessage({ ...context, config, account, wsClient, frame, state, runtime, reply, turnAdoptionLifecycle });
+     } catch {
+         runtime.error?.("[wecom-live] routing failed");
+         await reply.finish("", "未能完成本次处理。");
+@@ -617,13 +623,11 @@ export async function monitorWeComProvider(options) {
+                 });
+                 if (!entry)
+                     return;
+-                // 按 accountId:chatId 串行排队，保证同一会话消息按序处理，
+-                // 避免并发触发 OpenClaw 前台回复栅栏（ForegroundReplyFence）互相抑制
+-                // 导致较早消息的流式回复被丢弃、thinking 流无法 finish 而一直 loading。
++                // 按账号、会话串行准入，核心接管之后由其校验提问者与处理后续消息。
+                 const { status } = enqueueWeComChatTask({
+                     accountId: entry.account.accountId,
+                     chatId: entry.chatId,
+-                    task: () => processWeComMessageNow(entry),
++                    task: lifecycle => processWeComMessageNow(entry, lifecycle),
+                 });
+                 if (status === "queued") {
+                     runtime.log?.(`[wecom] Chat task queued for chat=${entry.chatId} (previous task still running)`);
+@@ -676,7 +680,7 @@ export async function monitorWeComProvider(options) {
+                     enqueueWeComChatTask({
+                         accountId: entry.account.accountId,
+                         chatId: entry.chatId,
+-                        task: () => processWeComMessageNow(entry),
++                        task: lifecycle => processWeComMessageNow(entry, lifecycle),
+                     });
+                 }
+             }
