@@ -1,0 +1,47 @@
+diff --git a/extensions/feishu/src/identity-header.ts b/extensions/feishu/src/identity-header.ts
+index c44d21200..e05a8f4ce 100644
+--- a/extensions/feishu/src/identity-header.ts
++++ b/extensions/feishu/src/identity-header.ts
+@@ -61,15 +61,21 @@ export function resolveCardNote(selection: {
+ }): string | undefined {
+   const provider = selection.provider?.trim();
+   const model = selection.model?.trim();
+-  const prefix = provider && !/[<>\r\n]/u.test(provider) ? provider + "/" : "";
+-  if (!model || model === prefix || /[<>\r\n]/u.test(model)) {
++  const effort = selection.thinkLevel?.trim();
++  if (!model || !/^[a-z0-9][a-z0-9._:+/-]{0,149}$/iu.test(model)) {
+     return undefined;
+   }
+-  const effort = selection.thinkLevel?.trim();
+-  return [
+-    model.startsWith(prefix) ? model : prefix + model,
+-    effort && !/[<>\r\n]/u.test(effort) ? effort : undefined,
+-  ]
+-    .filter(Boolean)
+-    .join(" ");
++  const validPart = /^[a-z0-9][a-z0-9._+-]{0,60}$/iu;
++  let name = model;
++  if (provider && validPart.test(provider)) {
++    const prefix = provider.toLowerCase() + "/";
++    while (name.toLowerCase().startsWith(prefix)) {
++      name = name.slice(prefix.length);
++    }
++    if (!name) {
++      return undefined;
++    }
++    name = provider + "/" + name;
++  }
++  return effort && validPart.test(effort) ? name + " " + effort : name;
+ }
+diff --git a/extensions/feishu/src/reply-dispatcher.test.ts b/extensions/feishu/src/reply-dispatcher.test.ts
+index c7eebe10b..b15dbc71f 100644
+--- a/extensions/feishu/src/reply-dispatcher.test.ts
++++ b/extensions/feishu/src/reply-dispatcher.test.ts
+@@ -236,6 +236,7 @@ describe("createFeishuReplyDispatcher streaming behavior", () => {
+ 
+   it.each([
+     ["vendor", "vendor/org/model-latest", "high", "vendor/org/model-latest high"],
++    ["vendor", "Vendor/vendor/model", "low", "vendor/model low"],
+     ["vendor", "model", undefined, "vendor/model"],
+     ["", "model", "low", "model low"],
+     ["vendor", "", "high", undefined],
