@@ -1,0 +1,253 @@
+diff --git a/extensions/feishu/src/identity-header.ts b/extensions/feishu/src/identity-header.ts
+index fa51a91fb..06a9a1ae9 100644
+--- a/extensions/feishu/src/identity-header.ts
++++ b/extensions/feishu/src/identity-header.ts
+@@ -54,7 +54,10 @@ export function resolveCardHeader(
+   };
+ }
+ 
+-export function resolveCardNote(context: { model?: string; modelFull?: string }): string | undefined {
++export function resolveCardNote(context: {
++  model?: string;
++  modelFull?: string;
++}): string | undefined {
+   const model = (context.modelFull ?? context.model)?.split("/").at(-1)?.trim();
+   return model && !/[<>\r\n]/u.test(model) ? model : undefined;
+ }
+diff --git a/extensions/feishu/src/live-card.ts b/extensions/feishu/src/live-card.ts
+index af8c62fef..d4443acc0 100644
+--- a/extensions/feishu/src/live-card.ts
++++ b/extensions/feishu/src/live-card.ts
+@@ -58,11 +58,14 @@ export function cardElements(params: {
+     });
+   }
+   if (params.note) {
+-    elements.push({ tag: "hr" }, {
+-      tag: "markdown",
+-      content: `<font color='grey'>${params.note}</font>`,
+-      element_id: "note",
+-    });
++    elements.push(
++      { tag: "hr" },
++      {
++        tag: "markdown",
++        content: `<font color='grey'>${params.note}</font>`,
++        element_id: "note",
++      },
++    );
+   }
+   return elements;
+ }
+diff --git a/extensions/feishu/src/streaming-card.test.ts b/extensions/feishu/src/streaming-card.test.ts
+index 4bdece1de..2f9214039 100644
+--- a/extensions/feishu/src/streaming-card.test.ts
++++ b/extensions/feishu/src/streaming-card.test.ts
+@@ -5,6 +5,7 @@ import { jsonResponse, withFetchPreconnect } from "openclaw/plugin-sdk/test-env"
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import { listenOnLoopback } from "../../test-support/hanging-loopback-server.js";
+ import { readRequestBody, stripDispatcher, writeOversizedJson } from "./http.test-support.js";
++import * as liveCard from "./live-card.js";
+ import { FeishuStreamingSession } from "./streaming-card.js";
+ import {
+   createStreamingSession,
+@@ -137,6 +138,7 @@ function readSummary(body: string | undefined): string {
+ describe("FeishuStreamingSession", () => {
+   beforeEach(() => {
+     vi.useRealTimers();
++    vi.spyOn(liveCard, "readLoadingIcon").mockResolvedValue(undefined);
+   });
+ 
+   afterEach(async () => {
+@@ -147,6 +149,56 @@ describe("FeishuStreamingSession", () => {
+     }
+   });
+ 
++  it("keeps the icon after the live body and retries a failed full replacement without resending", async () => {
++    vi.spyOn(liveCard, "readLoadingIcon").mockResolvedValue("FAKE_ICON_FOR_TEST");
++    const cards: Record<string, unknown>[][] = [];
++    const sequences: number[] = [];
++    const create = vi.fn(async () => ({ code: 0, data: { message_id: "om_fixture" } }));
++    const session = createStreamingSession(
++      { im: { message: { create } } } as never,
++      { appId: "live", appSecret: "test" },
++      undefined,
++      createMemoryFetch((url, raw) => {
++        if (url.pathname.includes("/auth/")) {
++          return jsonResponse(createStreamingTokenPayload());
++        }
++        const body = JSON.parse(raw);
++        if (body.sequence) {
++          sequences.push(body.sequence);
++        }
++        if (body.data || body.card) {
++          cards.push(JSON.parse(body.data ?? body.card.data).body.elements);
++          if (cards.length === 2) {
++            return jsonResponse({ code: 999 }, 503);
++          }
++        }
++        return jsonResponse({ code: 0, data: { card_id: "live" } });
++      }),
++    );
++    await session.start("chat", "chat_id", { note: "sample" });
++    await session.update("核对中");
++    await session.closeWithResult("已完成", { note: "sample", progress: "核对中" });
++    expect(create).toHaveBeenCalledTimes(1);
++    expect(sequences).toEqual([2, 3, 4, 5, 6]);
++    expect(cards[0]).toMatchObject([
++      { element_id: "content", content: "收到，正在处理…" },
++      { element_id: "loading_icon", icon: { img_key: "FAKE_ICON_FOR_TEST" } },
++      { tag: "hr" },
++      { element_id: "note" },
++    ]);
++    expect(cards[2]).toEqual(cards[1]);
++    expect(cards[2]).toMatchObject([
++      { tag: "collapsible_panel", expanded: false, elements: [{ content: "核对中" }] },
++      { element_id: "content", content: "已完成" },
++      { tag: "hr" },
++      { element_id: "note", content: "<font color='grey'>sample</font>" },
++    ]);
++    expect(JSON.stringify(cards[2])).not.toContain("loading_icon");
++    const large = liveCard.cardElements({ text: "结果", progress: "😀".repeat(40000) });
++    expect(Buffer.byteLength(JSON.stringify(large))).toBeLessThan(30720);
++    expect(JSON.stringify(large)).not.toContain("\\ude00");
++  });
++
+   function mockActiveSession(
+     options: Omit<Parameters<typeof createActiveSession>[1], "log">,
+     failures: {
+diff --git a/extensions/feishu/src/streaming-card.ts b/extensions/feishu/src/streaming-card.ts
+index 56807441e..436e7b23e 100644
+--- a/extensions/feishu/src/streaming-card.ts
++++ b/extensions/feishu/src/streaming-card.ts
+@@ -247,23 +247,24 @@ export class FeishuStreamingSession {
+       };
+     }
+ 
+-    const createCard = () => this.requestCardKit(
+-      "",
+-      "create",
+-      "POST",
+-      () => ({ type: "card_json", data: JSON.stringify(cardJson) }),
+-      async (response, auditContext) => {
+-        if (!response.ok && response.status !== 400) {
+-          cancelUnreadResponseBody(response);
+-          throw new Error(`Create card request failed with HTTP ${response.status}`);
+-        }
+-        return await readProviderJsonResponse<{
+-          code: number;
+-          msg: string;
+-          data?: { card_id: string };
+-        }>(response, auditContext);
+-      },
+-    );
++    const createCard = () =>
++      this.requestCardKit(
++        "",
++        "create",
++        "POST",
++        () => ({ type: "card_json", data: JSON.stringify(cardJson) }),
++        async (response, auditContext) => {
++          if (!response.ok && response.status !== 400) {
++            cancelUnreadResponseBody(response);
++            throw new Error(`Create card request failed with HTTP ${response.status}`);
++          }
++          return await readProviderJsonResponse<{
++            code: number;
++            msg: string;
++            data?: { card_id: string };
++          }>(response, auditContext);
++        },
++      );
+     let createData = await createCard();
+     if (icon && createData.code === 200570) {
+       icon = undefined;
+@@ -433,13 +434,13 @@ export class FeishuStreamingSession {
+     await this.queue;
+   }
+ 
+-  async update(text: string): Promise<void> {
+-    if (!this.state || this.closed || !text) {
++  async update(snapshot: string): Promise<void> {
++    if (!this.state || this.closed || !snapshot) {
+       return;
+     }
+     // The caller supplies the complete current card text. CardKit derives its own
+     // display delta, so merging snapshots here can duplicate divergent reasoning.
+-    text = fitCardText(text);
++    const text = fitCardText(snapshot);
+     this.state.currentText = text;
+     this.pendingText = text;
+     this.clearFlushTimer();
+@@ -505,7 +506,8 @@ export class FeishuStreamingSession {
+       }
+     }
+ 
+-    const rebuild = this.state.hasIcon || options?.progress || (options?.note && !this.state.hasNote);
++    const rebuild =
++      this.state.hasIcon || options?.progress || (options?.note && !this.state.hasNote);
+     if (!rebuild && options?.note) {
+       await this.updateNoteContent(options.note);
+     }
+@@ -524,28 +526,44 @@ export class FeishuStreamingSession {
+       this.log?.(`Close failed: ${String(error)}`);
+     }
+     if (rebuild) {
++      if (closeError !== undefined) {
++        try {
++          await this.updateSettings(
++            { streaming_mode: false, summary: { content: truncateSummary(acceptedText) } },
++            "close",
++            "Close streaming card",
++          );
++        } catch {
++          this.log?.("Retrying with a complete non-streaming card");
++        }
++      }
+       const state = this.state;
+       for (let attempt = 0; attempt < 3; attempt++) {
+         const card = {
+           schema: "2.0",
+           config: { streaming_mode: false, summary: { content: truncateSummary(text) } },
+           header: state.header,
+-          body: { elements: cardElements({
+-            text,
+-            note: options?.note,
+-            progress: attempt < 2 ? options?.progress : undefined,
+-          }) },
++          body: {
++            elements: cardElements({
++              text,
++              note: options?.note,
++              progress: attempt < 2 ? options?.progress : undefined,
++            }),
++          },
+         };
+         try {
+           state.sequence++;
+           await this.requestCardKit(
+-            `/${state.cardId}`, "final-card", "PUT",
++            `/${state.cardId}`,
++            "final-card",
++            "PUT",
+             () => ({
+               card: { type: "card_json", data: JSON.stringify(card) },
+               sequence: state.sequence,
+               uuid: `f_${state.cardId}_${state.sequence}`,
+             }),
+-            (response, context) => assertSuccessfulCardKitResponse(response, context, "Finalize card"),
++            (response, context) =>
++              assertSuccessfulCardKitResponse(response, context, "Finalize card"),
+           );
+           state.sentText = text;
+           visibleContentSent = Boolean(text.trim());
+@@ -556,7 +574,9 @@ export class FeishuStreamingSession {
+           closeError = error;
+           this.log?.(`Final card update failed: ${String(error)}`);
+           if (attempt < 2) {
+-            await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
++            await new Promise<void>((resolve) => {
++              setTimeout(resolve, 350 * (attempt + 1));
++            });
+           }
+         }
+       }
