@@ -1,0 +1,607 @@
+diff --git a/extensions/feishu/src/card-progress.ts b/extensions/feishu/src/card-progress.ts
+new file mode 100644
+index 000000000..e53b54a14
+--- /dev/null
++++ b/extensions/feishu/src/card-progress.ts
+@@ -0,0 +1,119 @@
++import type { GetReplyOptions } from "openclaw/plugin-sdk/reply-runtime";
++import { stripReasoningTagsFromText } from "openclaw/plugin-sdk/text-chunking";
++
++type Item = Parameters<NonNullable<GetReplyOptions["onItemEvent"]>>[0];
++type Tool = Parameters<NonNullable<GetReplyOptions["onToolStart"]>>[0];
++
++function publicProse(text: string) {
++  return stripReasoningTagsFromText(text, { mode: "strict", trim: "both" })
++    .replace(/`{3}[\s\S]*?(?:`{3}|$)/gu, "")
++    .replace(
++      /^.*(?:authorization\s*:|(?:api[_-]?key|secret|password|token)\s*[:=]|(?:sk-|ghp_|xox[baprs]-)[\w-]{8,}|-----BEGIN .*PRIVATE KEY|^\s*[$>]\s+).*$/gimu,
++      "",
++    )
++    .trim();
++}
++
++function toolLabel({ name, args }: Tool) {
++  switch (name) {
++    case "read":
++    case "read_file": {
++      const file = args?.path ?? args?.file_path;
++      if (typeof file === "string" && file.endsWith("/SKILL.md")) {
++        const skill =
++          /\/skills\/(feishu-(?:doc|wiki|drive|perm)|weather|healthcheck|skill-creator|github|summarize)\/SKILL\.md$/u.exec(
++            file,
++          )?.[1];
++        return skill ? `🖥️ 正在读取 ${skill} skill` : "🖥️ 正在读取 skill";
++      }
++      return "🔧 正在读取文件";
++    }
++    case "exec":
++    case "bash":
++    case "process":
++      return "🖥️ 正在执行任务";
++    case "edit":
++    case "write":
++    case "apply_patch":
++      return "✏️ 正在更新文件";
++    case "web_search":
++    case "web_fetch":
++    case "browser":
++      return "🔎 正在查找资料";
++    case "image_generation":
++      return "🎨 正在生成图片";
++    default:
++      return "🔧 正在使用工具";
++  }
++}
++
++export class CardProgress {
++  private rows = new Map<string, string>();
++  private ended = new Set<string>();
++  private tools = new Set<string>();
++  private anonymous = 0;
++  private lastTool?: string;
++  status = "";
++
++  preamble(item: Item) {
++    const id = item.itemId || "anonymous-" + this.anonymous;
++    if (this.ended.has(id)) {
++      return false;
++    }
++    if (item.phase === "end") {
++      this.ended.add(id);
++      if (!item.itemId) {
++        this.anonymous++;
++      }
++    }
++    const text = publicProse(item.progressText ?? "");
++    const previous = this.rows.get(id);
++    if (!text || previous === text || (item.phase !== "end" && previous?.startsWith(text))) {
++      return false;
++    }
++    const latest = !previous || Array.from(this.rows.keys()).at(-1) === id;
++    this.rows.set(id, text);
++    if (latest) {
++      this.status = "";
++    }
++    return true;
++  }
++
++  tool(item: Tool) {
++    const id = item.toolCallId || item.itemId;
++    if (id) {
++      if (this.tools.has(id)) {
++        if (
++          this.lastTool === id &&
++          this.status === "🔧 正在读取文件" &&
++          item.args &&
++          item.phase === "start"
++        ) {
++          this.status = toolLabel(item);
++          return true;
++        }
++        return false;
++      }
++      this.tools.add(id);
++    }
++    if (item.phase && item.phase !== "start" && item.phase !== "update") {
++      return false;
++    }
++    this.lastTool = id;
++    this.status = toolLabel(item);
++    return true;
++  }
++
++  history(answer: string) {
++    const paragraphs = new Set(answer.trim().split(/\n\n+/u));
++    const rows = [...new Set(this.rows.values())];
++    if (answer.trim().startsWith(rows.join("\n\n"))) {
++      return "";
++    }
++    return rows.filter((row) => !paragraphs.has(row) && row !== answer.trim()).join("\n\n");
++  }
++
++  render(answer: string, status = this.status) {
++    return [this.history(answer), answer, status].filter(Boolean).join("\n\n");
++  }
++}
+diff --git a/extensions/feishu/src/reply-dispatcher.model-wait.test.ts b/extensions/feishu/src/reply-dispatcher.model-wait.test.ts
+index 5de6f252d..b05fa51a1 100644
+--- a/extensions/feishu/src/reply-dispatcher.model-wait.test.ts
++++ b/extensions/feishu/src/reply-dispatcher.model-wait.test.ts
+@@ -1,5 +1,6 @@
+ import * as ssrfRuntime from "openclaw/plugin-sdk/ssrf-runtime";
+ import { afterEach, beforeEach, expect, it, vi } from "vitest";
++import * as liveCard from "./live-card.js";
+ import { createFeishuReplyDispatcher } from "./reply-dispatcher.js";
+ import { installReplyRuntime } from "./reply-dispatcher.test-support.js";
+ 
+@@ -17,6 +18,7 @@ beforeEach(() => {
+   vi.useFakeTimers();
+   vi.setSystemTime(1_000);
+   vi.clearAllMocks();
++  vi.spyOn(liveCard, "readLoadingIcon").mockResolvedValue(undefined);
+ });
+ 
+ afterEach(() => {
+@@ -74,12 +76,13 @@ it.each(["", "Earlier answer."])(
+         });
+         await vi.advanceTimersByTimeAsync(160);
+         expect(publishedTexts.at(-1)).toContain(previousText);
+-        expect(publishedTexts.at(-1)).toContain("Looking up records");
++        expect(publishedTexts.at(-1)).toContain("🔧 正在使用工具");
++        expect(publishedTexts.at(-1)).not.toContain("Looking up records");
+       }
+       const waitText = "Waiting for the local model to respond";
+       await reply.onItemEvent?.({ ...waitItem, phase: "update", progressText: waitText });
+       await vi.advanceTimersByTimeAsync(160);
+-      expect(publishedTexts.at(-1)).toContain(waitText);
++      expect(publishedTexts.at(-1)).toContain("⏳ 正在等待模型响应");
+ 
+       await reply.onItemEvent?.({ ...waitItem, phase: "end" });
+       reply.onModelSelected?.({
+@@ -90,13 +93,13 @@ it.each(["", "Earlier answer."])(
+       await vi.advanceTimersByTimeAsync(160);
+       if (previousText) {
+         expect(publishedTexts.at(-1)).toContain(previousText);
+-        expect(publishedTexts.at(-1)).toContain("Looking up records");
+-        expect(publishedTexts.at(-1)).not.toContain(waitText);
++        expect(publishedTexts.at(-1)).toContain("🔧 正在使用工具");
++        expect(publishedTexts.at(-1)).not.toContain("Looking up records");
++        expect(publishedTexts.at(-1)).not.toContain("⏳ 正在等待模型响应");
+         expect(message.delete).not.toHaveBeenCalled();
+       } else {
+-        expect(message.delete).toHaveBeenCalledExactlyOnceWith({
+-          path: { message_id: "om_model_wait" },
+-        });
++        expect(publishedTexts.at(-1)).toBe("收到，正在处理…");
++        expect(message.delete).not.toHaveBeenCalled();
+       }
+     } finally {
+       await lifecycle.onIdle?.();
+diff --git a/extensions/feishu/src/reply-dispatcher.test.ts b/extensions/feishu/src/reply-dispatcher.test.ts
+index 151529a2a..8f3f35892 100644
+--- a/extensions/feishu/src/reply-dispatcher.test.ts
++++ b/extensions/feishu/src/reply-dispatcher.test.ts
+@@ -502,7 +502,7 @@ describe("createFeishuReplyDispatcher streaming behavior", () => {
+     const actualSend = await vi.importActual<typeof import("./send.js")>("./send.js");
+     sendStructuredCardFeishuMock.mockImplementation(actualSend.sendStructuredCardFeishu);
+     const name = "界".repeat(1_100);
+-    const body = "x".repeat(24_576);
++    const body = "x".repeat(28_672);
+     const { options } = createDispatcherHarness({
+       identity: { name },
+       requiredMentionTargets: [{ openId: "ou_peer_bot", name: "Peer Bot", key: "" }],
+@@ -1053,6 +1053,79 @@ describe("createFeishuReplyDispatcher streaming behavior", () => {
+     },
+   );
+ 
++  it.each(["answer", "empty", "error", "abort"])(
++    "settles interleaved public progress for %s",
++    async (end) => {
++      resolveFeishuAccountMock.mockReturnValue(createReplyAccount("card", "partial", "feishu"));
++      const first = createDispatcherHarness({ allowReasoningPreview: true });
++      const second = createDispatcherHarness({ sessionKey: "other" });
++      await first.options.onReplyStart?.();
++      await second.options.onReplyStart?.();
++      const opts = first.result.replyOptions;
++      expect(opts.onReasoningStream).toBeUndefined();
++      expect(opts.suppressDefaultToolProgressMessages).toBe(true);
++      expect(opts.shouldDeliverCommentaryPayloads?.()).toBe(false);
++      const preamble = (itemId: string, progressText: string, phase = "end") =>
++        opts.onItemEvent?.({ kind: "preamble", itemId, progressText, phase });
++      await preamble("a", "检查", "update");
++      await preamble("a", "检查配置。");
++      await preamble("a", "过期", "update");
++      await opts.onToolStart?.({ name: "read", toolCallId: "t1", args: { path: "/private/file" } });
++      await opts.onToolStart?.({
++        name: "read",
++        toolCallId: "t2",
++        args: { path: "/private/skills/weather/SKILL.md" },
++      });
++      await opts.onItemEvent?.({
++        kind: "tool",
++        toolCallId: "t1",
++        phase: "end",
++        summary: "private output",
++      });
++      await preamble("b", "<think>private</think>核对完成。");
++      await preamble("c", "核对完成。");
++      await opts.onItemEvent?.({
++        kind: "preamble",
++        progressText: "private",
++        hideFromChannelProgress: true,
++      });
++      await second.result.replyOptions.onItemEvent?.({
++        kind: "preamble",
++        progressText: "独立会话",
++      });
++      await second.options.onIdle?.();
++      expectClosed("独立会话", 1);
++      const history = "检查配置。\n\n核对完成。";
++      if (end === "answer") {
++        await first.options.final({ text: "结果。" });
++      } else if (end === "empty") {
++        await first.options.final({ text: "  " });
++      } else if (end === "error") {
++        opts.onPartialReply?.({ text: "部分结果" });
++        await first.options.final({ text: "private error", isError: true });
++      }
++      await first.options.onIdle?.();
++      await preamble("late", "过期");
++      expect(streamingInstances).toHaveLength(2);
++      const updates = streamingUpdateTexts();
++      expect(updates).toContain("检查配置。\n\n🔧 正在读取文件");
++      expect(updates).toContain("检查配置。\n\n🖥️ 正在读取 weather skill");
++      expect(updates).toContain(history);
++      expect(updates.join("")).not.toMatch(/过期|private|独立会话/u);
++      if (end === "answer") {
++        expect(stream(0).closeWithResult).toHaveBeenCalledWith("结果。", {
++          note: undefined,
++          progress: history,
++        });
++      } else {
++        expectClosed(
++          end === "error" ? history + "\n\n部分结果\n\n处理未完成，请稍后重试。" : history,
++        );
++      }
++      expectNoStaticReply();
++    },
++  );
++
+   it.each(["auto", "card"] as const)(
+     "settles an empty %s reply without static content",
+     async (mode) => {
+@@ -1066,9 +1139,9 @@ describe("createFeishuReplyDispatcher streaming behavior", () => {
+       expectNoStaticReply();
+       expect(streamingInstances).toHaveLength(mode === "card" ? 1 : 0);
+       if (mode === "card") {
+-        expectClosed("");
+-        await expect(result.ensureNoVisibleReplyFallback("zero-final-count")).resolves.toBe(true);
+-        expect(sendMessageFeishuMock).toHaveBeenCalledTimes(1);
++        expectClosed("处理已结束，未生成回复，请重试。");
++        await expect(result.ensureNoVisibleReplyFallback("zero-final-count")).resolves.toBe(false);
++        expectNoStaticReply();
+       }
+     },
+   );
+@@ -1659,7 +1732,7 @@ describe("createFeishuReplyDispatcher streaming behavior", () => {
+       toolCallId: "search-1",
+       phase: "start",
+       visible: true,
+-      label: "Web Search",
++      label: "🔎 正在查找资料",
+     },
+     {
+       name: "process",
+diff --git a/extensions/feishu/src/reply-dispatcher.tool-glyphs.test.ts b/extensions/feishu/src/reply-dispatcher.tool-glyphs.test.ts
+index 38c8c34bc..5311ff449 100644
+--- a/extensions/feishu/src/reply-dispatcher.tool-glyphs.test.ts
++++ b/extensions/feishu/src/reply-dispatcher.tool-glyphs.test.ts
+@@ -1,6 +1,7 @@
+ import { projectAgentToolActivity } from "openclaw/plugin-sdk/agent-harness-runtime";
+ import * as ssrfRuntime from "openclaw/plugin-sdk/ssrf-runtime";
+ import { afterEach, beforeEach, expect, it, vi } from "vitest";
++import * as liveCard from "./live-card.js";
+ import { createFeishuReplyDispatcher } from "./reply-dispatcher.js";
+ import { installReplyRuntime } from "./reply-dispatcher.test-support.js";
+ 
+@@ -18,6 +19,7 @@ beforeEach(() => {
+   vi.useFakeTimers();
+   vi.setSystemTime(1_000);
+   vi.clearAllMocks();
++  vi.spyOn(liveCard, "readLoadingIcon").mockResolvedValue(undefined);
+ });
+ 
+ afterEach(() => {
+@@ -26,8 +28,8 @@ afterEach(() => {
+ });
+ 
+ it.each([
+-  { name: "exec", toolCallId: "exec-1", expected: "🛠️ Exec" },
+-  { name: "web_search", toolCallId: "search-1", expected: "🔎 Web Search" },
++  { name: "exec", toolCallId: "exec-1", expected: "🖥️ 正在执行任务" },
++  { name: "web_search", toolCallId: "search-1", expected: "🔎 正在查找资料" },
+ ] as const)(
+   "puts $expected on the streaming card status line",
+   async ({ name, toolCallId, expected }) => {
+diff --git a/extensions/feishu/src/reply-dispatcher.ts b/extensions/feishu/src/reply-dispatcher.ts
+index 71d8dffa3..e1a7518b4 100644
+--- a/extensions/feishu/src/reply-dispatcher.ts
++++ b/extensions/feishu/src/reply-dispatcher.ts
+@@ -24,9 +24,11 @@ import type { GetReplyOptions } from "openclaw/plugin-sdk/reply-runtime";
+ import { stripReasoningTagsFromText } from "openclaw/plugin-sdk/text-chunking";
+ import type { ClawdbotConfig, OutboundIdentity, ReplyPayload, RuntimeEnv } from "../runtime-api.js";
+ import { resolveFeishuRuntimeAccount } from "./accounts.js";
++import { CardProgress } from "./card-progress.js";
+ import { resolveConfiguredHttpTimeoutMs } from "./client-timeout.js";
+ import { createFeishuClient } from "./client.js";
+ import { resolveCardHeader, resolveCardNote } from "./identity-header.js";
++import { acknowledgement, fitCardText } from "./live-card.js";
+ import {
+   chunkFeishuPostMarkdown,
+   materializeFeishuPostMarkdownSoftBreaks,
+@@ -259,7 +261,12 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+   // CardKit activity whenever either hook could rewrite or cancel the eventual send.
+   const previewStreamingEnabled = streamingEnabled && !modifyingHooksRegistered;
+   const coreBlockStreamingEnabled = resolveChannelStreamingBlockEnabled(account.config) === true;
+-  const reasoningPreviewEnabled = previewStreamingEnabled && params.allowReasoningPreview === true;
++  const liveCard = previewStreamingEnabled && renderMode === "card" && !coreBlockStreamingEnabled;
++  const reasoningPreviewEnabled =
++    !liveCard && previewStreamingEnabled && params.allowReasoningPreview === true;
++  let progress = new CardProgress();
++  let progressClosed = false;
++  let errorFinal = false;
+ 
+   let streaming: FeishuStreamingSession | null = null;
+   let streamText = "";
+@@ -315,6 +322,9 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+   };
+ 
+   const buildCombinedStreamText = (thinking: string, answer: string): string => {
++    if (liveCard) {
++      return progress.render(answer);
++    }
+     const content = [thinking ? formatReasoningPrefix(thinking) : "", answer]
+       .filter(Boolean)
+       .join("\n\n---\n\n");
+@@ -339,6 +349,9 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+     if (mode === "snapshot" && nextText === lastPartial) {
+       return;
+     }
++    if (liveCard) {
++      progress.status = "";
++    }
+     if (mode === "delta") {
+       // Consume completed blocks in preview order, never by suffix overlap.
+       let offset = previewBlockOffset;
+@@ -433,6 +446,8 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+     snapshotBaseText = "";
+     snapshotPrefixLengths.clear();
+     hasStreamingFinalText = false;
++    progress = new CardProgress();
++    errorFinal = false;
+   };
+ 
+   const performStreamingClose = async (
+@@ -446,6 +461,16 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+     const updateQueueToClose = partialUpdateQueue;
+     const finalizedAnswerText = streamText;
+     const finalizedReasoningText = reasoningText;
++    const history = liveCard ? progress.history(finalizedAnswerText) : "";
++    const fold = history && hasStreamingFinalText && !errorFinal && finalizedAnswerText.trim();
++    const settledText = liveCard
++      ? fold
++        ? finalizedAnswerText
++        : fitCardText(
++            [history, finalizedAnswerText].filter(Boolean).join("\n\n") ||
++              "处理已结束，未生成回复，请重试。",
++          )
++      : undefined;
+     const outcome = {
+       disposition,
+       content: finalizedAnswerText,
+@@ -460,14 +485,18 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+       let finalizationError: unknown;
+       if (streamingToClose?.isActive()) {
+         statusLine = "";
+-        const text = buildCombinedStreamText(finalizedReasoningText, finalizedAnswerText);
++        const text =
++          settledText ?? buildCombinedStreamText(finalizedReasoningText, finalizedAnswerText);
+         let closed: FeishuReplyDeliveryResult;
+         try {
+           if (disposition === "discarded") {
+             closed = await streamingToClose.discard();
+           } else {
+             const finalNote = resolveCardNote(responsePrefixContextProvider());
+-            closed = await streamingToClose.closeWithResult(text, { note: finalNote });
++            closed = await streamingToClose.closeWithResult(text, {
++              note: finalNote,
++              ...(fold ? { progress: history } : {}),
++            });
+           }
+         } catch (error: unknown) {
+           if (!isChannelPartialDeliveryError(error)) {
+@@ -573,9 +602,7 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+     preparedPostText?: boolean;
+   }): Promise<FeishuReplyDeliveryResult> => {
+     const header = paramsLocal.useCard ? resolveCardHeader(agentId, identity) : undefined;
+-    const note = paramsLocal.useCard
+-      ? resolveCardNote(responsePrefixContextProvider())
+-      : undefined;
++    const note = paramsLocal.useCard ? resolveCardNote(responsePrefixContextProvider()) : undefined;
+     const chunkSource = paramsLocal.useCard
+       ? paramsLocal.text
+       : materializeFeishuPostMarkdownSoftBreaks(
+@@ -743,7 +770,10 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+     }
+     await sendMessageFeishu({
+       ...replyTarget,
+-      text: NO_VISIBLE_REPLY_FALLBACK_TEXT,
++      text:
++        (liveCard &&
++          fitCardText([progress.history(streamText), streamText].filter(Boolean).join("\n\n"))) ||
++        NO_VISIBLE_REPLY_FALLBACK_TEXT,
+       ...(requiredMentionTargets?.length ? { mentions: requiredMentionTargets } : {}),
+     });
+     visibleReplySent = true;
+@@ -797,6 +827,7 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+ 
+   function queueIdleSideEffects(): Promise<void> {
+     idleRequestedForReply = true;
++    progressClosed = true;
+     if (activeIdleSideEffectsPromise) {
+       return activeIdleSideEffectsPromise;
+     }
+@@ -1082,9 +1113,21 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+       }
+     },
+     deliver: async (inputPayload: ReplyPayload, info) => {
++      if (liveCard && (inputPayload.isReasoning || inputPayload.isCommentary)) {
++        return noVisibleFeishuReplyDelivery;
++      }
++      const safePayload =
++        liveCard && info.kind === "final" && inputPayload.isError
++          ? {
++              text: [hasStreamingFinalText ? "" : streamText, "处理未完成，请稍后重试。"]
++                .filter(Boolean)
++                .join("\n\n"),
++              isError: true,
++            }
++          : inputPayload;
+       // Delivery runs after modifying hooks. Render here so native cards carry the
+       // accepted prose, and a canceled payload never creates a card.
+-      const prepared = await renderFeishuReplyPayload(inputPayload, {
++      const prepared = await renderFeishuReplyPayload(safePayload, {
+         to: sendTarget,
+         identity,
+         // Cards notify only required bot recipients; incoming user mentions remain context.
+@@ -1114,7 +1157,7 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+               payload.isError === true && hasStreamingFinalText,
+             )
+           : reply.text;
+-      const hasText = reply.hasText;
++      const hasText = reply.hasText && (!liveCard || Boolean(reply.text.trim()));
+       const hasMedia = reply.hasMedia;
+       const ttsSupplement = getReplyPayloadTtsSupplement(payload);
+       const ttsTextAlreadyVisible = ttsSupplement?.visibleTextAlreadyDelivered === true;
+@@ -1128,7 +1171,9 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+           }),
+         );
+       const finalTextExceedsStreamingLimit =
+-        info?.kind === "final" && hasText && text.length > textChunkLimit;
++        info?.kind === "final" &&
++        hasText &&
++        (text.length > textChunkLimit || (liveCard && fitCardText(text) !== text));
+       // Feishu's table ceiling applies to static card elements, not CardKit's streamed markdown.
+       // Keep the intents separate so an active preview cannot fork into an independent post.
+       const cardRenderingRequested =
+@@ -1268,6 +1313,11 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+             if (info?.kind === "final") {
+               // Final payloads can be cumulative snapshots or independent
+               // notices. Preserve both when the latter arrives after an answer.
++              if (liveCard) {
++                progress.status = "";
++                errorFinal = payload.isError === true && !hasStreamingFinalText;
++                progressClosed = true;
++              }
+               streamText = text;
+               hasStreamingFinalText = true;
+               flushStreamingCardUpdate(buildCombinedStreamText(reasoningText, streamText));
+@@ -1385,6 +1435,9 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+     delivery,
+     replyOptions: {
+       onPreparedAgentRunStart: () => {
++        if (liveCard && !progressClosed) {
++          startStreaming();
++        }
+         if (streamingEnabled && activeReplyKey) {
+           activeFeishuReplySenders.set(activeReplyKey, sendMessageToolReply);
+         }
+@@ -1399,10 +1452,24 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+       },
+       onModelSelected,
+       disableBlockStreaming: !coreBlockStreamingEnabled,
++      suppressDefaultToolProgressMessages: liveCard || undefined,
++      suppressToolProgressMessages: liveCard || undefined,
++      commentaryProgressEnabled: liveCard || undefined,
++      commentaryPayloadsEnabled: liveCard || undefined,
++      shouldDeliverCommentaryPayloads: liveCard ? () => false : undefined,
++      onToolStart: liveCard
++        ? (tool: Parameters<NonNullable<GetReplyOptions["onToolStart"]>>[0]) => {
++            if (!progressClosed && progress.tool(tool)) {
++              startStreaming();
++              flushStreamingCardUpdate(progress.render(streamText));
++            }
++            return false;
++          }
++        : undefined,
+       preserveProgressCallbackStartOrder: previewStreamingEnabled ? true : undefined,
+       onPartialReply: previewStreamingEnabled
+         ? (payload: ReplyPayload) => {
+-            if (!payload.text) {
++            if (!payload.text || payload.isReasoning || (liveCard && progressClosed)) {
+               return false;
+             }
+             const cleaned = stripReasoningTagsFromText(payload.text, {
+@@ -1434,6 +1501,35 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+       onReasoningEnd: reasoningPreviewEnabled ? () => false : undefined,
+       onItemEvent: previewStreamingEnabled
+         ? (payload: Parameters<NonNullable<GetReplyOptions["onItemEvent"]>>[0]) => {
++            if (liveCard) {
++              if (
++                progressClosed ||
++                payload.hideFromChannelProgress ||
++                payload.suppressChannelProgress
++              ) {
++                return false;
++              }
++              if (payload.kind === "model-wait") {
++                if (payload.phase === "end" && !modelWaitLine) {
++                  return false;
++                }
++                modelWaitLine = payload.phase === "end" ? "" : "⏳ 正在等待模型响应";
++                startStreaming();
++                flushStreamingCardUpdate(
++                  progress.render(streamText, modelWaitLine || undefined) || acknowledgement,
++                );
++                return false;
++              }
++              const changed =
++                payload.kind === "preamble"
++                  ? progress.preamble(payload)
++                  : payload.kind === "tool" && progress.tool(payload);
++              if (changed) {
++                startStreaming();
++                flushStreamingCardUpdate(progress.render(streamText));
++              }
++              return false;
++            }
+             if (
+               payload.kind === "preamble" ||
+               payload.hideFromChannelProgress ||
+@@ -1465,6 +1561,9 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+         : undefined,
+       onAssistantMessageStart: previewStreamingEnabled
+         ? (assistantMessageIndex?: number) => {
++            if (liveCard && progressClosed) {
++              return false;
++            }
+             // Snapshots cover one assistant message. Freeze earlier prose at the
+             // source boundary so tool continuations cannot replace it.
+             snapshotBaseText = streamText ? `${streamText}\n\n` : "";
+@@ -1478,10 +1577,12 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+             return updateStreamingStatusLine("", false);
+           }
+         : undefined,
+-      onCompactionStart: previewStreamingEnabled
+-        ? () => updateStreamingStatusLine("📦 **Compacting context...**")
+-        : undefined,
+-      onCompactionEnd: previewStreamingEnabled ? () => updateStreamingStatusLine("") : undefined,
++      onCompactionStart:
++        !liveCard && previewStreamingEnabled
++          ? () => updateStreamingStatusLine("📦 **Compacting context...**")
++          : undefined,
++      onCompactionEnd:
++        !liveCard && previewStreamingEnabled ? () => updateStreamingStatusLine("") : undefined,
+     },
+     ensureNoVisibleReplyFallback,
+   };
