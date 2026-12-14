@@ -1,0 +1,43 @@
+diff --git a/src/display.ts b/src/display.ts
+index 500ebbe..6dbe852 100644
+--- a/src/display.ts
++++ b/src/display.ts
+@@ -6,7 +6,8 @@ const sensitive =
+ 
+ // Never read body.quote, URLs, sender metadata, or the core's synthesized message body.
+ export function triggerQuote(body?: Partial<MessageBody>) {
+-  if (!body || body.msgtype === "event") return "";
++  // Group streams already respond to the original callback. Proactive pages have no reply target.
++  if (!body || body.msgtype === "event" || body.chattype === "group") return "";
+   let text = "";
+   switch (body.msgtype) {
+     case "mixed":
+diff --git a/src/live-reply.ts b/src/live-reply.ts
+index 9f38d6d..395c2e2 100644
+--- a/src/live-reply.ts
++++ b/src/live-reply.ts
+@@ -109,9 +109,9 @@ export class LiveReply {
+       }) => {
+         if (
+           !payload.text ||
+-          !this.prefix ||
++          this.transport.frame.body?.msgtype === "event" ||
+           payload.isReasoning ||
+-          payload.text.startsWith(this.prefix)
++          (this.prefix && payload.text.startsWith(this.prefix))
+         )
+           return payload;
+         const text = payload.isError ? "未能完成本次处理。" : payload.text;
+diff --git a/src/monitor.js b/src/monitor.js
+index ed05cec..4ae016c 100644
+--- a/src/monitor.js
++++ b/src/monitor.js
+@@ -447,7 +447,7 @@ function createSdkLogger(runtime, accountId) {
+  */
+ export async function monitorWeComProvider(options) {
+     const { account, config, runtime, abortSignal, setStatus } = options;
+-    runtime.log?.(`[${account.accountId}] [${PLUGIN_VERSION}] Initializing WSClient with SDK... [wecom-live/v1]`);
++    runtime.log?.(`[${account.accountId}] [${PLUGIN_VERSION}] Initializing WSClient with SDK... [wecom-live/v2]`);
+     // 启动消息状态定期清理
+     startMessageStateCleanup();
+     return new Promise((resolve, reject) => {
