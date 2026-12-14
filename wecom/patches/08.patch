@@ -1,0 +1,267 @@
+diff --git a/src/channel.js b/src/channel.js
+index 32436cc..203a34a 100644
+--- a/src/channel.js
++++ b/src/channel.js
+@@ -5,7 +5,7 @@ import { monitorWeComProvider } from "./monitor.js";
+ import { getWeComWebSocket } from "./state-manager.js";
+ import { wecomSetupWizard, wecomSetupAdapter } from "./onboarding.js";
+ import { listWeComAccountIds, resolveWeComAccountMulti, resolveDefaultWeComAccountId, hasMultiAccounts, } from "./accounts.js";
+-import { CHANNEL_ID, TEXT_CHUNK_LIMIT, WEBHOOK_PATHS } from "./const.js";
++import { ABSOLUTE_MAX_BYTES, CHANNEL_ID, TEXT_CHUNK_LIMIT, WEBHOOK_PATHS } from "./const.js";
+ import { uploadAndSendMedia } from "./media-uploader.js";
+ import { registerAgentWebhookTarget, deregisterAgentWebhookTarget } from "./agent/webhook.js";
+ import { resolveWecomTarget } from "./target.js";
+@@ -66,6 +66,38 @@ async function sendWeComMessage({ to, content, accountId, cfg, }) {
+         chatId,
+     };
+ }
++async function mediaNotDispatched(message, retryable = true) {
++    const sdk = await import("openclaw/plugin-sdk/error-runtime").catch(() => undefined);
++    if (sdk && "PlatformMessageNotDispatchedError" in sdk) {
++        const NotDispatched = sdk.PlatformMessageNotDispatchedError;
++        throw new NotDispatched(message, { cause: undefined, retryable });
++    }
++    throw new Error(message);
++}
++// 文件已确认。后续文字独立投递，不能用文字回执覆盖文件或因说明失败重发文件。
++async function finishMedia(receipt, hooks, sendText, caption, downgradeNote) {
++    if (!caption && !downgradeNote)
++        return receipt;
++    await hooks.onDeliveryResult?.(receipt);
++    const meta = {};
++    for (const [kind, content] of [
++        ["caption", caption],
++        ["downgradeNote", downgradeNote && `ℹ️ ${downgradeNote}`],
++    ]) {
++        if (!content)
++            continue;
++        try {
++            await hooks.onPlatformSendDispatch?.();
++            hooks.assertDirectAdapterHandoff?.();
++            await sendText(content);
++        }
++        catch {
++            meta[`${kind}Failed`] = true;
++            console.warn(`[wecom-outbound] Media acknowledged, ${kind} send failed`);
++        }
++    }
++    return Object.keys(meta).length ? { ...receipt, meta } : receipt;
++}
+ // 企业微信频道元数据
+ const meta = {
+     id: CHANNEL_ID,
+@@ -343,7 +375,9 @@ export const wecomPlugin = {
+         sendText: async ({ to, text, accountId, cfg }) => {
+             return sendWeComMessage({ to, content: text, accountId: accountId ?? undefined, cfg });
+         },
+-        sendMedia: async ({ to, text, mediaUrl, mediaLocalRoots, accountId, cfg }) => {
++        sendMedia: async (ctx) => {
++            const { to, text, mediaUrl, mediaLocalRoots, accountId, cfg } = ctx;
++            const hooks = ctx;
+             const resolvedAccountId = accountId ?? DEFAULT_ACCOUNT_ID;
+             const channelPrefix = new RegExp(`^${CHANNEL_ID}:`, "i");
+             const chatId = to.replace(channelPrefix, "");
+@@ -359,27 +393,22 @@ export const wecomPlugin = {
+                     mediaUrl,
+                     chatId,
+                     mediaLocalRoots,
++                    onPlatformSendDispatch: hooks.onPlatformSendDispatch,
++                    assertDirectAdapterHandoff: hooks.assertDirectAdapterHandoff,
+                 });
+                 if (result.rejected) {
+-                    return sendWeComMessage({ to, content: `⚠️ ${result.rejectReason}`, accountId: resolvedAccountId, cfg });
++                    return mediaNotDispatched(result.rejectReason ?? "WeCom media rejected", false);
+                 }
+-                if (!result.ok) {
+-                    const fallbackContent = text
+-                        ? `${text}\n📎 ${mediaUrl}`
+-                        : `📎 ${mediaUrl}`;
+-                    return sendWeComMessage({ to, content: fallbackContent, accountId: resolvedAccountId, cfg });
++                if (result.failureStage === "load" || result.failureStage === "upload") {
++                    return mediaNotDispatched(`WeCom media ${result.failureStage} failed`);
+                 }
+-                if (text) {
+-                    await sendWeComMessage({ to, content: text, accountId: resolvedAccountId, cfg });
++                if (result.sendErrorCode !== undefined) {
++                    throw new Error(`WeCom media send rejected (errcode=${result.sendErrorCode})`);
+                 }
+-                if (result.downgradeNote) {
+-                    await sendWeComMessage({ to, content: `ℹ️ ${result.downgradeNote}`, accountId: resolvedAccountId, cfg });
++                if (!result.ok || !result.messageId) {
++                    throw new Error("WeCom media delivery unconfirmed");
+                 }
+-                return {
+-                    channel: CHANNEL_ID,
+-                    messageId: result.messageId,
+-                    chatId,
+-                };
++                return finishMedia({ channel: CHANNEL_ID, messageId: result.messageId, chatId }, hooks, (content) => sendWeComMessage({ to, content, accountId: resolvedAccountId, cfg }), text, result.downgradeNote);
+             }
+             // ── 回退到 Agent HTTP API ──
+             if (!cfg) {
+@@ -391,46 +420,37 @@ export const wecomPlugin = {
+                 throw new Error(`WSClient not connected for account ${resolvedAccountId} and Agent mode is not configured. ` +
+                     `Please configure either Bot (botId + secret) or Agent (corpId + corpSecret + agentId).`);
+             }
+-            // Agent 模式：文本 fallback（Agent HTTP API 不支持直接发 mediaUrl，需先上传）
+             const target = resolveWecomTarget(chatId);
+             if (!target) {
+                 throw new Error(`Cannot resolve outbound target from "${to}"`);
+             }
+-            console.log(`[wecom-outbound] Bot WS unavailable, sending media via Agent HTTP API to ${JSON.stringify(target)}`);
+-            // 尝试下载并上传媒体到企微
++            let mediaId;
+             try {
+-                const mediaResponse = await fetch(mediaUrl);
+-                if (mediaResponse.ok) {
+-                    const buffer = Buffer.from(await mediaResponse.arrayBuffer());
+-                    const filename = mediaUrl.split('/').pop() || 'file.bin';
+-                    const mediaId = await uploadAgentMedia({
+-                        agent,
+-                        type: 'file',
+-                        buffer,
+-                        filename,
+-                    });
+-                    await sendAgentMedia({
+-                        agent,
+-                        toUser: target.touser,
+-                        toParty: target.toparty,
+-                        toTag: target.totag,
+-                        chatId: target.chatid,
+-                        mediaId,
+-                        mediaType: 'file',
+-                    });
+-                    if (text) {
+-                        await sendAgentText({ agent, toUser: target.touser, toParty: target.toparty, toTag: target.totag, chatId: target.chatid, text });
+-                    }
+-                    return { channel: CHANNEL_ID, messageId: `agent-media-${Date.now()}`, chatId };
++                const response = await fetch(mediaUrl);
++                if (!response.ok)
++                    return mediaNotDispatched("WeCom media download failed");
++                const buffer = Buffer.from(await response.arrayBuffer());
++                if (buffer.length > ABSOLUTE_MAX_BYTES) {
++                    return mediaNotDispatched("WeCom media exceeds 20MB", false);
+                 }
++                const filename = new URL(mediaUrl).pathname.split("/").pop() || "file.bin";
++                mediaId = await uploadAgentMedia({ agent, type: "file", buffer, filename });
++            }
++            catch {
++                return mediaNotDispatched("WeCom media download or upload failed");
++            }
++            const recipient = {
++                agent, toUser: target.touser, toParty: target.toparty, toTag: target.totag, chatId: target.chatid,
++            };
++            await hooks.onPlatformSendDispatch?.();
++            hooks.assertDirectAdapterHandoff?.();
++            try {
++                await sendAgentMedia({ ...recipient, mediaId, mediaType: "file" });
+             }
+-            catch (err) {
+-                console.warn(`[wecom-outbound] Agent media upload failed, falling back to text:`, err);
++            catch {
++                throw new Error("WeCom media delivery unconfirmed");
+             }
+-            // 媒体上传失败，降级为文本 + URL
+-            const fallbackContent = text ? `${text}\n📎 ${mediaUrl}` : `📎 ${mediaUrl}`;
+-            await sendAgentText({ agent, toUser: target.touser, toParty: target.toparty, toTag: target.totag, chatId: target.chatid, text: fallbackContent });
+-            return { channel: CHANNEL_ID, messageId: `agent-${Date.now()}`, chatId };
++            return finishMedia({ channel: CHANNEL_ID, messageId: `agent-media-${Date.now()}`, chatId }, hooks, (content) => sendAgentText({ ...recipient, text: content }), text);
+         },
+     },
+     status: {
+diff --git a/src/media-uploader.js b/src/media-uploader.js
+index e0d4465..e3d50d8 100644
+--- a/src/media-uploader.js
++++ b/src/media-uploader.js
+@@ -6,7 +6,7 @@
+  * - 检测 MIME 类型并映射为企微媒体类型
+  * - 文件大小检查与降级策略
+  */
+-import { loadOutboundMediaFromUrl, detectMime, } from "./openclaw-compat.js";
++import { loadOutboundMediaFromUrl, MediaSizeLimitError, detectMime, } from "./openclaw-compat.js";
+ import { IMAGE_MAX_BYTES, VIDEO_MAX_BYTES, VOICE_MAX_BYTES, ABSOLUTE_MAX_BYTES, } from "./const.js";
+ // ============================================================================
+ // MIME → 企微媒体类型映射
+@@ -231,6 +231,7 @@ function mimeToExtension(mime) {
+  */
+ export async function uploadAndSendMedia(options) {
+     const { wsClient, mediaUrl, chatId, mediaLocalRoots, log, errorLog } = options;
++    let stage = "load";
+     try {
+         // 1. 加载媒体文件
+         log?.(`[wecom] Uploading media: url=${mediaUrl}`);
+@@ -250,14 +251,22 @@ export async function uploadAndSendMedia(options) {
+         }
+         const finalType = sizeCheck.finalType;
+         // 4. 分片上传获取 media_id
++        stage = "upload";
+         const uploadResult = await wsClient.uploadMedia(media.buffer, {
+             type: finalType,
+             filename: media.fileName,
+         });
+         log?.(`[wecom] Media uploaded: media_id=${uploadResult.media_id}, type=${finalType}`);
+         // 5. 统一通过 aibot_send_msg 主动发送媒体消息
++        stage = "handoff";
++        await options.onPlatformSendDispatch?.();
++        options.assertDirectAdapterHandoff?.();
++        stage = "send";
+         const result = await wsClient.sendMediaMessage(chatId, finalType, uploadResult.media_id);
+-        const messageId = result?.headers?.req_id ?? `wecom-media-${Date.now()}`;
++        const messageId = result?.headers?.req_id;
++        if (result?.errcode !== 0) throw result;
++        if (!messageId)
++            throw new Error("Missing WeCom media ACK");
+         log?.(`[wecom] Media sent via sendMediaMessage: chatId=${chatId}, type=${finalType}`);
+         return {
+             ok: true,
+@@ -268,10 +277,19 @@ export async function uploadAndSendMedia(options) {
+         };
+     }
+     catch (err) {
++        if (stage === "handoff")
++            throw err;
++        if (stage === "load" && err instanceof MediaSizeLimitError) {
++            return { ok: false, rejected: true, rejectReason: "文件大小超过了企业微信允许的最大限制 20MB。" };
++        }
++        const code = stage === "send" && err && typeof err === "object" && "errcode" in err
++            ? err.errcode : undefined;
+         const errMsg = String(err);
+         errorLog?.(`[wecom] Failed to upload/send media: url=${mediaUrl}, error=${errMsg}`);
+         return {
+             ok: false,
++            failureStage: stage,
++            sendErrorCode: typeof code === "number" && code !== 0 ? code : undefined,
+             error: errMsg,
+         };
+     }
+diff --git a/src/openclaw-compat.js b/src/openclaw-compat.js
+index b6fa4a8..e0a7cd9 100644
+--- a/src/openclaw-compat.js
++++ b/src/openclaw-compat.js
+@@ -14,6 +14,8 @@ import { fileURLToPath } from "node:url";
+ import { resolveStateDir } from "./state-dir-resolve.js";
+ export { resolveStateDir };
+ export const DEFAULT_ACCOUNT_ID = "default";
++export class MediaSizeLimitError extends Error {
++}
+ const _sdkReady = import("openclaw/plugin-sdk/core")
+     .then((sdk) => {
+     const exports = {};
+@@ -189,7 +191,7 @@ async function fetchRemoteMedia(url, maxBytes) {
+     }
+     const buffer = Buffer.from(await res.arrayBuffer());
+     if (maxBytes && buffer.length > maxBytes) {
+-        throw new Error(`Media from ${url} exceeds max size (${buffer.length} > ${maxBytes})`);
++        throw new MediaSizeLimitError(`Remote media exceeds max size (${buffer.length} > ${maxBytes})`);
+     }
+     const headerMime = res.headers.get("content-type")?.split(";")?.[0]?.trim();
+     let fileName;
+@@ -275,7 +277,7 @@ async function loadOutboundMediaFromUrlFallback(mediaUrl, options = {}) {
+         throw err;
+     }
+     if (maxBytes && data.length > maxBytes) {
+-        throw new Error(`Local media exceeds max size (${data.length} > ${maxBytes})`);
++        throw new MediaSizeLimitError(`Local media exceeds max size (${data.length} > ${maxBytes})`);
+     }
+     const mime = await detectMimeFallback({ buffer: data, filePath: mediaUrl });
+     const fileName = path.basename(mediaUrl) || undefined;
