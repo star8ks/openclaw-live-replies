@@ -1,0 +1,25 @@
+diff --git a/src/display.ts b/src/display.ts
+index c2f9d2b..500ebbe 100644
+--- a/src/display.ts
++++ b/src/display.ts
+@@ -1,4 +1,4 @@
+-import type { MessageBody } from "../dist/src/message-parser.js";
++import type { MessageBody } from "./message-parser.js";
+ 
+ export const MAX_BYTES = 20480;
+ const sensitive =
+diff --git a/src/live-reply.ts b/src/live-reply.ts
+index 4620af2..6c7dfa6 100644
+--- a/src/live-reply.ts
++++ b/src/live-reply.ts
+@@ -1,7 +1,7 @@
+ import type { WSClient, WsFrame } from "@wecom/aibot-node-sdk";
+-import type { MessageBody } from "../dist/src/message-parser.js";
+-import { sendWeComReply, StreamExpiredError } from "../dist/src/message-sender.js";
+-import { withTimeout } from "../dist/src/timeout.js";
++import type { MessageBody } from "./message-parser.js";
++import { sendWeComReply, StreamExpiredError } from "./message-sender.js";
++import { withTimeout } from "./timeout.js";
+ import { Progress, triggerQuote, duration, pages } from "./display.js";
+ import { setTimeout as sleep } from "node:timers/promises";
+ 
