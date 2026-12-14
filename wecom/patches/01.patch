@@ -1,0 +1,183 @@
+diff --git a/src/display.ts b/src/display.ts
+new file mode 100644
+index 0000000..c2f9d2b
+--- /dev/null
++++ b/src/display.ts
+@@ -0,0 +1,177 @@
++import type { MessageBody } from "../dist/src/message-parser.js";
++
++export const MAX_BYTES = 20480;
++const sensitive =
++  /(?:authorization\s*:|(?:api[_-]?key|secret|password|token|密码|密钥|验证码)\s*[:=：]|(?:sk-|ghp_|xox[baprs]-)[\w-]{8,}|-----BEGIN .*PRIVATE KEY|Bearer\s+\S+)/iu;
++
++// Never read body.quote, URLs, sender metadata, or the core's synthesized message body.
++export function triggerQuote(body?: Partial<MessageBody>) {
++  if (!body || body.msgtype === "event") return "";
++  let text = "";
++  switch (body.msgtype) {
++    case "mixed":
++      text =
++        body.mixed?.msg_item
++          ?.filter((i) => i.msgtype === "text")
++          .map((i) => i.text?.content)
++          .join(" ") || "【图文】";
++      break;
++    case "text":
++      text = body.text?.content ?? "";
++      break;
++    case "voice":
++      text = "【语音】";
++      break;
++    case "file":
++      text = "【文件】";
++      break;
++    case "image":
++      text = "【图片】";
++      break;
++    case "video":
++      text = "【视频】";
++      break;
++    default:
++      text = "【消息】";
++  }
++  text = text.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
++  if (!text || /^@\S+$/u.test(text)) text = "【提及机器人】";
++  if (sensitive.test(text) || /(?:https?:\/\/|www\.)/iu.test(text)) text = "【消息内容已隐藏】";
++  const chars = Array.from(text);
++  const safe = chars
++    .slice(0, 72)
++    .join("")
++    .replace(/[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/gu, (c) =>
++      String.fromCharCode(c.charCodeAt(0) + 0xfee0),
++    );
++  return "> " + safe + (chars.length > 72 ? "…" : "") + "\n\n";
++}
++
++export function pages(text: string, prefix: string) {
++  const limit = MAX_BYTES - Buffer.byteLength(prefix);
++  const result: string[] = [];
++  let current = "",
++    bytes = 0;
++  for (const c of text) {
++    const size = Buffer.byteLength(c);
++    if (bytes + size > limit) {
++      result.push(prefix + current);
++      current = "";
++      bytes = 0;
++    }
++    current += c;
++    bytes += size;
++  }
++  if (current) result.push(prefix + current);
++  return result;
++}
++
++export function duration(ms: number) {
++  const seconds = Math.floor(Math.max(ms, 0) / 1000);
++  const mins = Math.floor(seconds / 60);
++  return "用时 " + (mins ? mins + " 分 " : "") + (seconds % 60) + " 秒";
++}
++
++export function publicText(text: string) {
++  // Reject unmatched or nested reasoning delimiters as well as complete spans.
++  if (
++    /<\s*\/?\s*(?:think(?:ing)?|reasoning|analysis|reflection|scratchpad|tool_call|tool_result)\b/iu.test(
++      text,
++    )
++  )
++    return "";
++  return text
++    .replace(/`{3}[\s\S]*?(?:`{3}|$)/gu, "")
++    .split("\n")
++    .filter(
++      (line) =>
++        !sensitive.test(line) &&
++        !/^\s*(?:[$>] |(?:sudo|ssh|curl|bash|git|npm|pnpm|cat|python3?|node)\s)/iu.test(line),
++    )
++    .join("\n")
++    .trim();
++}
++
++type Item = {
++  kind?: string;
++  phase?: string;
++  name?: string;
++  itemId?: string;
++  toolCallId?: string;
++  progressText?: string;
++  hideFromChannelProgress?: boolean;
++  suppressChannelProgress?: boolean;
++};
++
++function label(name?: string) {
++  switch (name) {
++    case "bash":
++    case "exec":
++    case "process":
++      return "🖥️ 正在执行任务";
++    case "read":
++    case "read_file":
++      return "📖 正在读取文件";
++    case "write":
++    case "edit":
++    case "apply_patch":
++      return "✏️ 正在更新文件";
++    case "web_search":
++    case "web_fetch":
++    case "browser":
++      return "🔎 正在查找资料";
++    case "image_generation":
++      return "🎨 正在生成图片";
++    default:
++      return "🔧 正在使用工具";
++  }
++}
++
++export class Progress {
++  private rows = new Map<string, string>();
++  private ended = new Set<string>();
++  private tools = new Set<string>();
++  private current?: string;
++  private anonymous = 0;
++  private toolLine = "";
++  push(item: Item) {
++    if (item.hideFromChannelProgress || item.suppressChannelProgress) return false;
++    if (item.kind === "tool") {
++      const id = item.toolCallId || item.itemId;
++      if (item.phase === "end") {
++        if (id) this.tools.add(id);
++        if (this.current !== id || !this.toolLine) return false;
++        this.toolLine = "";
++        return true;
++      }
++      if (item.phase && !["start", "update"].includes(item.phase)) return false;
++      if (id && this.tools.has(id)) return false;
++      if (id) this.tools.add(id);
++      this.current = id;
++      this.toolLine = label(item.name);
++      return true;
++    }
++    if (item.kind !== "preamble") return false;
++    const id = item.itemId || "anonymous-" + this.anonymous;
++    if (this.ended.has(id)) return false;
++    if (item.phase === "end") {
++      this.ended.add(id);
++      if (!item.itemId) this.anonymous++;
++    }
++    const text = publicText(item.progressText ?? "");
++    const previous = this.rows.get(id);
++    if (!text || previous === text || previous?.startsWith(text)) return false;
++    this.rows.set(id, text);
++    if (Array.from(this.rows.keys()).at(-1) === id) this.toolLine = "";
++    return true;
++  }
++  history() {
++    return [...new Set(this.rows.values())].join("\n\n");
++  }
++  preview(prefix: string) {
++    const status = this.toolLine || "正在处理…";
++    const text = [this.history(), status].filter(Boolean).join("\n\n");
++    const chunks = pages(text, prefix);
++    return chunks.length === 1 ? chunks[0] : chunks.at(-1)!;
++  }
++}
