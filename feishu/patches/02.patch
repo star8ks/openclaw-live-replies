@@ -1,0 +1,234 @@
+diff --git a/extensions/feishu/src/live-card.ts b/extensions/feishu/src/live-card.ts
+new file mode 100644
+index 000000000..af8c62fef
+--- /dev/null
++++ b/extensions/feishu/src/live-card.ts
+@@ -0,0 +1,68 @@
++import { createHash } from "node:crypto";
++import { readFile } from "node:fs/promises";
++import path from "node:path";
++import { resolveStateDir } from "openclaw/plugin-sdk/state-paths";
++import { sliceUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
++
++export const acknowledgement = "收到，正在处理…";
++
++export async function readLoadingIcon(domain: string, appId: string) {
++  const scope = createHash("sha256").update(`${domain}|${appId}`).digest("hex");
++  const file = path.join(resolveStateDir(), "feishu", "loading", `${scope}.txt`);
++  const key = (await readFile(file, "utf8").catch(() => "")).trim();
++  return /^img_[a-zA-Z0-9_-]{8,128}$/u.test(key) ? key : undefined;
++}
++
++export function fitCardText(text: string, bytes = 24576) {
++  if (Buffer.byteLength(JSON.stringify(text)) <= bytes) {
++    return text;
++  }
++  let start = Math.max(0, text.length - bytes);
++  let end = text.length;
++  while (start < end) {
++    const mid = Math.floor((start + end) / 2);
++    if (Buffer.byteLength(JSON.stringify(text.slice(mid))) > bytes - 8) {
++      start = mid + 1;
++    } else {
++      end = mid;
++    }
++  }
++  return "…\n" + sliceUtf16Safe(text, start, text.length);
++}
++
++export function cardElements(params: {
++  text: string;
++  note?: string;
++  icon?: string;
++  progress?: string;
++}) {
++  const elements: Record<string, unknown>[] = [];
++  if (params.progress) {
++    const budget = 26000 - Buffer.byteLength(JSON.stringify(params.text));
++    if (budget > 64) {
++      elements.push({
++        tag: "collapsible_panel",
++        expanded: false,
++        header: { title: { tag: "plain_text", content: "处理过程" } },
++        elements: [{ tag: "markdown", content: fitCardText(params.progress, budget) }],
++      });
++    }
++  }
++  elements.push({ tag: "markdown", content: params.text, element_id: "content" });
++  if (params.icon) {
++    elements.push({
++      tag: "markdown",
++      content: " ",
++      icon: { tag: "custom_icon", img_key: params.icon, size: "16px 16px" },
++      element_id: "loading_icon",
++    });
++  }
++  if (params.note) {
++    elements.push({ tag: "hr" }, {
++      tag: "markdown",
++      content: `<font color='grey'>${params.note}</font>`,
++      element_id: "note",
++    });
++  }
++  return elements;
++}
+diff --git a/extensions/feishu/src/streaming-card.ts b/extensions/feishu/src/streaming-card.ts
+index fc5141d4c..56807441e 100644
+--- a/extensions/feishu/src/streaming-card.ts
++++ b/extensions/feishu/src/streaming-card.ts
+@@ -5,6 +5,7 @@ import { fetchWithSsrFGuard } from "openclaw/plugin-sdk/ssrf-runtime";
+ import { sliceUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
+ import { FEISHU_HTTP_TIMEOUT_MS } from "./client-timeout.js";
+ import { getFeishuUserAgent } from "./client.js";
++import { acknowledgement, cardElements, fitCardText, readLoadingIcon } from "./live-card.js";
+ import { sendFeishuMessage } from "./message-send.js";
+ import { resolveFeishuCardTemplate } from "./native-card.js";
+ import {
+@@ -28,6 +29,8 @@ type CardState = {
+   currentText: string;
+   sentText: string;
+   hasNote: boolean;
++  hasIcon: boolean;
++  header?: unknown;
+ };
+ 
+ type CardKitResponse = { code?: number; msg?: string };
+@@ -226,23 +229,14 @@ export class FeishuStreamingSession {
+       return;
+     }
+ 
+-    const elements: Record<string, unknown>[] = [
+-      { tag: "markdown", content: "", element_id: "content" },
+-    ];
+-    if (options?.note) {
+-      elements.push({ tag: "hr" });
+-      elements.push({
+-        tag: "markdown",
+-        content: `<font color='grey'>${options.note}</font>`,
+-        element_id: "note",
+-      });
+-    }
++    let icon = await readLoadingIcon(this.creds.domain ?? "feishu", this.creds.appId);
++    const elements = cardElements({ text: acknowledgement, icon, note: options?.note });
+     const cardJson: Record<string, unknown> = {
+       schema: "2.0",
+       config: {
+         streaming_mode: true,
+-        summary: { content: "[Generating...]" },
+-        streaming_config: { print_frequency_ms: { default: 50 }, print_step: { default: 1 } },
++        summary: { content: acknowledgement },
++        streaming_config: { print_frequency_ms: { default: 50 }, print_step: { default: 20 } },
+       },
+       body: { elements },
+     };
+@@ -253,13 +247,13 @@ export class FeishuStreamingSession {
+       };
+     }
+ 
+-    const createData = await this.requestCardKit(
++    const createCard = () => this.requestCardKit(
+       "",
+       "create",
+       "POST",
+       () => ({ type: "card_json", data: JSON.stringify(cardJson) }),
+       async (response, auditContext) => {
+-        if (!response.ok) {
++        if (!response.ok && response.status !== 400) {
+           cancelUnreadResponseBody(response);
+           throw new Error(`Create card request failed with HTTP ${response.status}`);
+         }
+@@ -270,6 +264,13 @@ export class FeishuStreamingSession {
+         }>(response, auditContext);
+       },
+     );
++    let createData = await createCard();
++    if (icon && createData.code === 200570) {
++      icon = undefined;
++      cardJson.body = { elements: cardElements({ text: acknowledgement, note: options?.note }) };
++      this.log?.("Loading icon rejected by CardKit, retrying without animation");
++      createData = await createCard();
++    }
+     if (createData.code !== 0 || !createData.data?.card_id) {
+       throw new Error(`Create card failed: ${createData.msg}`);
+     }
+@@ -297,6 +298,8 @@ export class FeishuStreamingSession {
+       currentText: "",
+       sentText: "",
+       hasNote: Boolean(options?.note),
++      hasIcon: Boolean(icon),
++      header: cardJson.header,
+     };
+     this.log?.(`Started streaming: cardId=${cardId}${messageId ? `, messageId=${messageId}` : ""}`);
+   }
+@@ -436,6 +439,7 @@ export class FeishuStreamingSession {
+     }
+     // The caller supplies the complete current card text. CardKit derives its own
+     // display delta, so merging snapshots here can duplicate divergent reasoning.
++    text = fitCardText(text);
+     this.state.currentText = text;
+     this.pendingText = text;
+     this.clearFlushTimer();
+@@ -471,7 +475,7 @@ export class FeishuStreamingSession {
+ 
+   async closeWithResult(
+     finalText?: string,
+-    options?: { note?: string },
++    options?: { note?: string; progress?: string },
+   ): Promise<FeishuReplyDeliveryResult> {
+     if (!this.state || this.closed) {
+       return { visibleReplySent: false };
+@@ -501,7 +505,8 @@ export class FeishuStreamingSession {
+       }
+     }
+ 
+-    if (options?.note) {
++    const rebuild = this.state.hasIcon || options?.progress || (options?.note && !this.state.hasNote);
++    if (!rebuild && options?.note) {
+       await this.updateNoteContent(options.note);
+     }
+ 
+@@ -518,6 +523,44 @@ export class FeishuStreamingSession {
+       closeError = error;
+       this.log?.(`Close failed: ${String(error)}`);
+     }
++    if (rebuild) {
++      const state = this.state;
++      for (let attempt = 0; attempt < 3; attempt++) {
++        const card = {
++          schema: "2.0",
++          config: { streaming_mode: false, summary: { content: truncateSummary(text) } },
++          header: state.header,
++          body: { elements: cardElements({
++            text,
++            note: options?.note,
++            progress: attempt < 2 ? options?.progress : undefined,
++          }) },
++        };
++        try {
++          state.sequence++;
++          await this.requestCardKit(
++            `/${state.cardId}`, "final-card", "PUT",
++            () => ({
++              card: { type: "card_json", data: JSON.stringify(card) },
++              sequence: state.sequence,
++              uuid: `f_${state.cardId}_${state.sequence}`,
++            }),
++            (response, context) => assertSuccessfulCardKitResponse(response, context, "Finalize card"),
++          );
++          state.sentText = text;
++          visibleContentSent = Boolean(text.trim());
++          finalWriteError = undefined;
++          closeError = undefined;
++          break;
++        } catch (error) {
++          closeError = error;
++          this.log?.(`Final card update failed: ${String(error)}`);
++          if (attempt < 2) {
++            await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
++          }
++        }
++      }
++    }
+     const finalState = this.state;
+     this.state = null;
+     this.pendingText = null;
