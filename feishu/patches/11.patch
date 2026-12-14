@@ -1,0 +1,884 @@
+diff --git a/extensions/feishu/src/bot.ts b/extensions/feishu/src/bot.ts
+index 54904eb73..857217889 100644
+--- a/extensions/feishu/src/bot.ts
++++ b/extensions/feishu/src/bot.ts
+@@ -57,6 +57,7 @@ import { resolveFeishuMessageDedupeKey } from "./dedupe-key.js";
+ import { maybeCreateDynamicAgent } from "./dynamic-agent.js";
+ import type { FeishuMessageEvent } from "./event-types.js";
+ import type { FeishuIngressLifecycle } from "./feishu-ingress.js";
++import type { InboundTyping } from "./inbound-typing.js";
+ import { isFeishuBroadcastMention, normalizeMentions } from "./mention.js";
+ import {
+   normalizeFeishuCommandProbeBody,
+@@ -93,6 +94,7 @@ export async function handleFeishuMessage(params: {
+   cfg: ClawdbotConfig;
+   event: FeishuMessageEvent;
+   receivedAtMs?: number;
++  inboundTyping?: InboundTyping;
+   preparedContent?: string;
+   preparedCommandSource?: ChannelCommandSource;
+   botOpenId?: string;
+@@ -295,7 +297,10 @@ export async function handleFeishuMessage(params: {
+     }
+   }
+ 
+-  const threadRoot = await prepareFeishuThreadRoot({ cfg, account, ctx, botOpenId, log });
++  const earlyGroup = params.inboundTyping?.group;
++  const preparedGroup = earlyGroup?.root.cfg === cfg ? earlyGroup : undefined;
++  const threadRoot =
++    preparedGroup?.root ?? (await prepareFeishuThreadRoot({ cfg, account, ctx, botOpenId, log }));
+   if (!threadRoot) {
+     return;
+   }
+@@ -306,9 +311,19 @@ export async function handleFeishuMessage(params: {
+   const historyLimit = resolvePromptHistoryLimit(
+     feishuCfg?.historyLimit ?? cfg.messages?.groupChat?.historyLimit,
+   );
+-  const groupAdmission = isGroup
+-    ? await resolveFeishuGroupAdmission({ cfg, account, ctx, senderUserId, isBotOwnedThread, log })
+-    : undefined;
++  const groupAdmission =
++    preparedGroup && preparedContent === undefined
++      ? preparedGroup.access
++      : isGroup
++        ? await resolveFeishuGroupAdmission({
++            cfg,
++            account,
++            ctx,
++            senderUserId,
++            isBotOwnedThread,
++            log,
++          })
++        : undefined;
+   if (isGroup && !groupAdmission) {
+     return;
+   }
+@@ -1240,6 +1255,7 @@ export async function handleFeishuMessage(params: {
+         sourceTarget: feishuTo,
+         replyToMessageId: replyTargetMessageId,
+         typingTargetMessageId,
++        typingManaged: Boolean(params.inboundTyping),
+         skipReplyToInMessages: !isGroup && !directThreadReply,
+         replyInThread,
+         rootId: ctx.rootId,
+diff --git a/extensions/feishu/src/inbound-typing.ts b/extensions/feishu/src/inbound-typing.ts
+new file mode 100644
+index 000000000..19376e2e9
+--- /dev/null
++++ b/extensions/feishu/src/inbound-typing.ts
+@@ -0,0 +1,129 @@
++import { createChannelPairingController } from "openclaw/plugin-sdk/channel-pairing";
++import { parseStrictNonNegativeInteger } from "openclaw/plugin-sdk/number-runtime";
++import type { ClawdbotConfig, RuntimeEnv } from "../runtime-api.js";
++import { resolveFeishuRuntimeAccount } from "./accounts.js";
++import { resolveFeishuGroupAdmission } from "./bot-admission.js";
++import { resolveBroadcastAgents } from "./bot-broadcast.js";
++import { prepareFeishuThreadRoot } from "./bot-thread-mentions.js";
++import type { FeishuMessageEvent } from "./event-types.js";
++import { parseFeishuMessageEvent, projectFeishuCommandSource } from "./message-content.js";
++import {
++  resolveFeishuDmIngressAccess,
++  resolveFeishuGroupSenderActivationIngressAccess,
++} from "./policy.js";
++import { getFeishuRuntime } from "./runtime.js";
++import { isFeishuGroupChatType } from "./types.js";
++import { createFeishuTypingCallbacks } from "./typing-lifecycle.js";
++
++export function beginInboundTyping(params: {
++  cfg: ClawdbotConfig;
++  accountId: string;
++  event: FeishuMessageEvent;
++  botOpenId?: string;
++  runtime?: RuntimeEnv;
++  signal?: AbortSignal;
++  trackTask?: (task: Promise<void>) => void;
++}) {
++  const { cfg, accountId, event, botOpenId, runtime, signal, trackTask } = params;
++  let closed = false;
++  let typing: ReturnType<typeof createFeishuTypingCallbacks>;
++  const finish = () => {
++    if (closed) {
++      return;
++    }
++    closed = true;
++    signal?.removeEventListener("abort", finish);
++    typing?.onCleanup?.();
++  };
++  signal?.addEventListener("abort", finish, { once: true });
++  const prepare = async () => {
++    if (!cfg.channels?.feishu || event.sender.sender_type === "bot" || signal?.aborted) {
++      return;
++    }
++    const account = resolveFeishuRuntimeAccount({ cfg, accountId });
++    if (!account.enabled || !account.configured || !account.config.typingIndicator) {
++      return;
++    }
++    const ctx = parseFeishuMessageEvent(event, botOpenId);
++    if (!ctx.senderOpenId || ctx.suppressReplyTarget) {
++      return;
++    }
++    const senderUserId = event.sender.sender_id.user_id?.trim();
++    const core = getFeishuRuntime();
++    const command =
++      ctx.commandSource &&
++      core.channel.commands.isControlCommandMessage(
++        projectFeishuCommandSource(ctx.commandSource),
++        cfg,
++      );
++    const log = runtime?.log ?? console.log;
++    let group;
++    if (isFeishuGroupChatType(ctx.chatType)) {
++      if (resolveBroadcastAgents(cfg, ctx.chatId)) {
++        return;
++      }
++      const root = await prepareFeishuThreadRoot({ cfg, account, ctx, botOpenId, log });
++      if (!root || !root.account.config.typingIndicator) {
++        return;
++      }
++      const access = await resolveFeishuGroupAdmission({ ...root, ctx, senderUserId, log });
++      group = { root, access };
++      if (!access?.activated) {
++        return { group };
++      }
++      if (command) {
++        const gate = await resolveFeishuGroupSenderActivationIngressAccess({
++          cfg: root.cfg,
++          accountId,
++          chatId: ctx.chatId,
++          allowFrom: access.groupConfig?.allowFrom ?? root.account.config.allowFrom,
++          senderOpenId: ctx.senderOpenId,
++          senderUserId,
++          requireMention: false,
++          mentionedBot: true,
++          command: { hasControlCommand: true },
++        });
++        if (!gate.commandAccess.authorized) {
++          return { group };
++        }
++      }
++    } else {
++      const pairing = createChannelPairingController({ core, channel: "feishu", accountId });
++      const gate = await resolveFeishuDmIngressAccess({
++        cfg,
++        accountId,
++        dmPolicy: account.config.dmPolicy,
++        allowFrom: account.config.allowFrom,
++        readAllowFromStore: pairing.readAllowFromStore,
++        senderOpenId: ctx.senderOpenId,
++        senderUserId,
++        conversationId: ctx.senderOpenId,
++        mayPair: true,
++        ...(command ? { command: { hasControlCommand: true } } : {}),
++      });
++      if (gate.ingress.admission !== "dispatch" || (command && !gate.commandAccess.authorized)) {
++        return;
++      }
++    }
++    if (!closed) {
++      typing = createFeishuTypingCallbacks({
++        cfg: group?.root.cfg ?? cfg,
++        accountId,
++        runtime,
++        messageId: ctx.messageId,
++        messageCreateTimeMs: parseStrictNonNegativeInteger(event.message.create_time),
++        managed: true,
++        trackTask,
++      });
++      void typing?.onReplyStart();
++    }
++    return { group };
++  };
++  const ready = prepare().catch(() => {
++    runtime?.log("feishu: could not start early typing feedback");
++    return undefined;
++  });
++  return { ready, finish };
++}
++
++export type InboundTyping = Awaited<ReturnType<typeof beginInboundTyping>["ready"]>;
+diff --git a/extensions/feishu/src/monitor.message-handler.ts b/extensions/feishu/src/monitor.message-handler.ts
+index b1952496d..c99a5682d 100644
+--- a/extensions/feishu/src/monitor.message-handler.ts
++++ b/extensions/feishu/src/monitor.message-handler.ts
+@@ -21,6 +21,7 @@ import {
+   FeishuIngressPermanentError,
+   type FeishuIngressLifecycle,
+ } from "./feishu-ingress.js";
++import { beginInboundTyping } from "./inbound-typing.js";
+ import { isMentionForwardRequest } from "./mention.js";
+ import { normalizeFeishuCommandProbeBody, projectFeishuCommandSource } from "./message-content.js";
+ import { parsePostContent } from "./post.js";
+@@ -35,6 +36,7 @@ type FeishuMessageReceiveHandlerContext = {
+   runtime?: RuntimeEnv;
+   chatHistories: Map<string, HistoryEntry[]>;
+   fireAndForget?: boolean;
++  abortSignal?: AbortSignal;
+   isAccountActive?: () => boolean;
+   trackTask?: (task: Promise<void>) => void;
+   handleMessage: typeof handleFeishuMessage;
+@@ -108,6 +110,7 @@ type FeishuMessageDebounceEntry = {
+   processingClaim?: FeishuMessageProcessingClaim;
+   turnAdoptionLifecycle?: FeishuIngressLifecycle;
+   abandoned?: boolean;
++  feedback?: ReturnType<typeof beginInboundTyping>;
+ };
+ 
+ function resolveFeishuDebounceMentions(params: {
+@@ -144,6 +147,7 @@ export function createFeishuMessageReceiveHandler({
+   runtime,
+   chatHistories,
+   fireAndForget,
++  abortSignal,
+   isAccountActive = () => true,
+   trackTask,
+   handleMessage,
+@@ -171,7 +175,13 @@ export function createFeishuMessageReceiveHandler({
+   });
+ 
+   const dispatchFeishuMessage = async (
+-    { event, receivedAtMs, messageDedupeKey, processingClaim }: FeishuMessageDebounceEntry,
++    {
++      event,
++      receivedAtMs,
++      messageDedupeKey,
++      processingClaim,
++      feedback,
++    }: FeishuMessageDebounceEntry,
+     turnAdoptionLifecycle?: FeishuIngressLifecycle,
+     preparedContent?: string,
+     preparedCommandSource?: ChannelCommandSource,
+@@ -187,8 +197,13 @@ export function createFeishuMessageReceiveHandler({
+     });
+     let admittedHandling: Promise<void> | undefined;
+     const task = async () => {
+-      if (turnAdoptionLifecycle?.abortSignal.aborted) {
+-        await turnAdoptionLifecycle.onAbandoned();
++      const inboundTyping = await feedback?.ready;
++      if (abortSignal?.aborted || turnAdoptionLifecycle?.abortSignal.aborted) {
++        if (turnAdoptionLifecycle) {
++          await turnAdoptionLifecycle.onAbandoned();
++        } else {
++          processingClaim?.release({ error: new Error("feishu account stopped before dispatch") });
++        }
+         return;
+       }
+       // Core owns the turn once it adopts or defers it: free the chat lane then so a
+@@ -199,6 +214,7 @@ export function createFeishuMessageReceiveHandler({
+         cfg,
+         event,
+         receivedAtMs,
++        inboundTyping,
+         preparedContent,
+         preparedCommandSource,
+         botOpenId: getBotOpenId(accountId),
+@@ -314,11 +330,11 @@ export function createFeishuMessageReceiveHandler({
+             if (!first || !last) {
+               return;
+             }
+-            if (admissionLifecycle.abortSignal.aborted) {
+-              await admissionLifecycle.onAbandoned();
+-              return;
+-            }
+             try {
++              if (admissionLifecycle.abortSignal.aborted) {
++                await admissionLifecycle.onAbandoned();
++                return;
++              }
+               if (activeEntries.length === 1) {
+                 await dispatchFeishuMessage(last, admissionLifecycle);
+                 await settle();
+@@ -361,12 +377,17 @@ export function createFeishuMessageReceiveHandler({
+             } catch (err) {
+               await admissionLifecycle.onAbandoned();
+               throw err;
++            } finally {
++              for (const entry of activeEntries) {
++                entry.feedback?.finish();
++              }
+             }
+           },
+         });
+       },
+       onError: (err, entries) => {
+         for (const entry of entries) {
++          entry.feedback?.finish();
+           entry.processingClaim?.release({ error: err });
+           try {
+             void Promise.resolve(entry.turnAdoptionLifecycle?.onAbandoned()).catch(
+@@ -463,11 +484,27 @@ export function createFeishuMessageReceiveHandler({
+       ...(claim.kind === "claimed" ? { processingClaim: claim.handle } : {}),
+       ...(turnAdoptionLifecycle ? { turnAdoptionLifecycle } : {}),
+     };
++    if (claim.kind === "claimed") {
++      const signal =
++        abortSignal && turnAdoptionLifecycle
++          ? AbortSignal.any([abortSignal, turnAdoptionLifecycle.abortSignal])
++          : (abortSignal ?? turnAdoptionLifecycle?.abortSignal);
++      debounceEntry.feedback = beginInboundTyping({
++        cfg: readConfig(),
++        event,
++        accountId,
++        runtime,
++        botOpenId,
++        signal,
++        trackTask,
++      });
++    }
+     if (claim.kind === "claimed" && turnAdoptionLifecycle) {
+       // The durable drain can abandon before the debounce timer flushes. Tie
+       // the logical claim and queued entry to that earlier lifecycle.
+       turnAdoptionLifecycle.onBeforeAbandon = () => {
+         debounceEntry.abandoned = true;
++        debounceEntry.feedback?.finish();
+         claim.handle.release({ error: new Error("feishu-ingress-abandoned-before-flush") });
+       };
+     }
+@@ -476,6 +513,7 @@ export function createFeishuMessageReceiveHandler({
+         await inboundDebouncer.enqueue(debounceEntry);
+         return { kind: "deferred" };
+       } catch (err) {
++        debounceEntry.feedback?.finish();
+         if (claim.kind === "claimed") {
+           claim.handle.release({ error: err });
+         }
+@@ -483,6 +521,7 @@ export function createFeishuMessageReceiveHandler({
+       }
+     }
+     const processing = inboundDebouncer.enqueue(debounceEntry).catch((err: unknown) => {
++      debounceEntry.feedback?.finish();
+       if (claim.kind === "claimed") {
+         claim.handle.release({ error: err });
+       }
+diff --git a/extensions/feishu/src/monitor.message-handler.typing.test.ts b/extensions/feishu/src/monitor.message-handler.typing.test.ts
+new file mode 100644
+index 000000000..3392d17e6
+--- /dev/null
++++ b/extensions/feishu/src/monitor.message-handler.typing.test.ts
+@@ -0,0 +1,252 @@
++import {
++  createInboundDebouncer,
++  resolveInboundDebounceMs,
++} from "openclaw/plugin-sdk/channel-inbound-debounce";
++import { createRuntimeEnv } from "openclaw/plugin-sdk/plugin-test-runtime";
++import * as ssrfRuntime from "openclaw/plugin-sdk/ssrf-runtime";
++import { afterAll, afterEach, expect, it, vi } from "vitest";
++import { handleFeishuMessage } from "./bot.js";
++import {
++  createFeishuTestConfig,
++  createFeishuTestEvent,
++  createFeishuTestRoute,
++  withFeishuRuntimeDefaults,
++} from "./bot.test-support.js";
++import * as dedup from "./dedup.js";
++import * as liveCard from "./live-card.js";
++import { createFeishuMessageReceiveHandler } from "./monitor.message-handler.js";
++import { installReplyRuntime } from "./reply-dispatcher.test-support.js";
++import { getFeishuRuntime } from "./runtime.js";
++
++const wire = vi.hoisted(() => {
++  const events: string[] = [];
++  const record = (event: string) => events.push(`${Date.now() - 1800000000000} ${event}`);
++  const delay = (ms: number) =>
++    new Promise<void>((resolve) => {
++      setTimeout(resolve, ms);
++    });
++  const create = vi.fn(async ({ path }: { path: { message_id: string } }) => {
++    record("start " + path.message_id);
++    await delay(1500);
++    record("ack " + path.message_id);
++    return { code: 0, data: { reaction_id: "r-" + path.message_id } };
++  });
++  const remove = vi.fn(async ({ path }: { path: { reaction_id: string } }) => {
++    record("clear " + path.reaction_id);
++    return { code: 0 };
++  });
++  return { events, record, delay, create, remove };
++});
++vi.mock("./client.js", async (original) => ({
++  ...(await original<typeof import("./client.js")>()),
++  createFeishuClient: () => ({
++    im: {
++      messageReaction: { create: wire.create, delete: wire.remove },
++      message: {
++        create: async () => {
++          wire.record("send");
++          return { code: 0, data: { message_id: "om_out" } };
++        },
++      },
++    },
++    contact: {
++      user: {
++        get: async () => {
++          wire.record("prepare");
++          await wire.delay(400);
++          return { data: {} };
++        },
++      },
++    },
++  }),
++}));
++vi.mock("./reasoning-preview.js", () => ({
++  resolveFeishuReasoningPreviewEnabled: async () => false,
++}));
++
++afterAll(() => {
++  vi.doUnmock("./client.js");
++  vi.doUnmock("./reasoning-preview.js");
++  vi.resetModules();
++});
++let restore: () => void;
++afterEach(() => {
++  restore();
++  vi.restoreAllMocks();
++  vi.useRealTimers();
++});
++
++function setup(options: { signal?: AbortSignal; modelDelay?: number; fail?: boolean } = {}) {
++  vi.useFakeTimers();
++  vi.setSystemTime(1800000000000);
++  wire.events.length = 0;
++  vi.clearAllMocks();
++  restore = installReplyRuntime();
++  const cfg = withFeishuRuntimeDefaults(
++    createFeishuTestConfig(
++      {
++        enabled: true,
++        appId: "test-typing",
++        appSecret: "fixture",
++        typingIndicator: true,
++        dmPolicy: "allowlist",
++        allowFrom: ["ou_sender"],
++        groupPolicy: "open",
++        requireMention: true,
++        renderMode: "card",
++        streaming: { mode: "partial" },
++      },
++      { messages: { inbound: { debounceMs: 250 } } },
++    ),
++  );
++  const runtime = getFeishuRuntime();
++  runtime.config.current = () => cfg;
++  runtime.channel.debounce = {
++    ...runtime.channel.debounce,
++    createInboundDebouncer,
++    resolveInboundDebounceMs,
++  };
++  runtime.channel.routing.resolveAgentRoute = () => createFeishuTestRoute();
++  runtime.channel.reply.dispatchReplyWithBufferedBlockDispatcher = async ({
++    dispatcherOptions,
++    replyOptions,
++  }) => {
++    wire.record("model");
++    await replyOptions?.onToolStart?.({ name: "read" });
++    await wire.delay(options.modelDelay ?? 200);
++    if (options.fail) {
++      throw new Error("test dispatch failure");
++    }
++    await dispatcherOptions.onReplyStart?.();
++    await dispatcherOptions.onReplyStart?.();
++    await dispatcherOptions.onIdle?.();
++    dispatcherOptions.onCleanup?.();
++    wire.record("done");
++    return { queuedFinal: true, counts: { tool: 0, block: 0, final: 1 } };
++  };
++  vi.spyOn(liveCard, "readLoadingIcon").mockResolvedValue(undefined);
++  vi.spyOn(ssrfRuntime, "fetchWithSsrFGuard").mockImplementation(async ({ url }) => {
++    if (url.endsWith("/cards")) {
++      wire.record("card");
++    }
++    const data = url.includes("/auth/")
++      ? { tenant_access_token: "fixture", expire: 7200 }
++      : { data: { card_id: "fixture" } };
++    return {
++      response: Response.json({ code: 0, ...data }),
++      finalUrl: url,
++      release: async () => {},
++    };
++  });
++  const seen = new Set<string>();
++  vi.spyOn(dedup, "claimUnprocessedFeishuMessage").mockImplementation(async ({ messageId }) => {
++    if (!messageId || seen.has(messageId)) {
++      return { kind: "duplicate" };
++    }
++    seen.add(messageId);
++    return {
++      kind: "claimed",
++      handle: { keys: [messageId], commit: async () => true, release: () => {} },
++    };
++  });
++  return createFeishuMessageReceiveHandler({
++    cfg,
++    abortSignal: options.signal,
++    channelRuntime: runtime.channel,
++    accountId: "default",
++    chatHistories: new Map(),
++    getBotOpenId: () => "ou_bot",
++    runtime: { ...createRuntimeEnv(), error: vi.fn(), log: vi.fn() },
++    handleMessage: handleFeishuMessage,
++    resolveDebounceText: ({ event }) => event.message.content,
++    hasProcessedMessage: async () => false,
++  });
++}
++
++it("starts one reaction per original before batching, preparation, model and card, then clears late acknowledgements", async () => {
++  const receive = setup();
++  const event = (messageId: string) =>
++    createFeishuTestEvent({ messageId, senderOpenId: "ou_sender" });
++  await receive(event("one"));
++  await receive(event("one"));
++  await vi.advanceTimersByTimeAsync(50);
++  await receive(event("two"));
++  await vi.advanceTimersByTimeAsync(3000);
++  expect(wire.events).toEqual([
++    "0 start one",
++    "50 start two",
++    "300 prepare",
++    "700 model",
++    "700 card",
++    "700 send",
++    "900 done",
++    "1500 ack one",
++    "1500 clear r-one",
++    "1550 ack two",
++    "1550 clear r-two",
++  ]);
++});
++
++it("keeps denied, self, bot, stale and unmentioned messages silent during debounce", async () => {
++  const receive = setup();
++  for (const event of [
++    createFeishuTestEvent({ messageId: "blocked", senderOpenId: "ou_blocked" }),
++    createFeishuTestEvent({ messageId: "self", senderOpenId: "ou_bot" }),
++    createFeishuTestEvent({ messageId: "bot", senderOpenId: "ou_sender", senderType: "bot" }),
++    createFeishuTestEvent({
++      messageId: "stale",
++      senderOpenId: "ou_sender",
++      message: { create_time: "1700000000" },
++    }),
++    createFeishuTestEvent({ messageId: "group", senderOpenId: "ou_sender", chatType: "group" }),
++  ]) {
++    await receive(event);
++  }
++  await vi.advanceTimersByTimeAsync(200);
++  expect(wire.create).not.toHaveBeenCalled();
++});
++
++it("reacts to a permitted group mention and cleans up on abort before flush", async () => {
++  const controller = new AbortController();
++  const receive = setup({ signal: controller.signal });
++  const event = createFeishuTestEvent({
++    messageId: "child",
++    senderOpenId: "ou_sender",
++    chatType: "group",
++    text: "@_user_1 hello",
++    message: {
++      root_id: "root",
++      mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "bot" }],
++    },
++  });
++  await receive(event);
++  await vi.advanceTimersByTimeAsync(50);
++  controller.abort();
++  await vi.advanceTimersByTimeAsync(1600);
++  expect(wire.events).toEqual(["0 start child", "1500 ack child", "1500 clear r-child"]);
++});
++
++it("starts during a busy chat lane and retries a failed add without delaying the first card", async () => {
++  const receive = setup({ modelDelay: 5000 });
++  wire.create.mockRejectedValueOnce(new Error("offline"));
++  await receive(createFeishuTestEvent({ messageId: "slow", senderOpenId: "ou_sender" }));
++  await vi.advanceTimersByTimeAsync(1000);
++  await receive(createFeishuTestEvent({ messageId: "queued", senderOpenId: "ou_sender" }));
++  await vi.advanceTimersByTimeAsync(4000);
++  expect(wire.events.slice(0, 4)).toEqual(["250 prepare", "650 model", "650 card", "650 send"]);
++  expect(wire.events).toContain("1000 start queued");
++  expect(wire.events).toContain("3000 start slow");
++  expect(wire.events.filter((x) => x.endsWith("model"))).toHaveLength(1);
++  await vi.advanceTimersByTimeAsync(8000);
++  expect(wire.create).toHaveBeenCalledTimes(3);
++  expect(wire.remove).toHaveBeenCalledTimes(2);
++});
++
++it("cleans up a reaction after a failed turn and retries a failed removal", async () => {
++  const receive = setup({ fail: true });
++  wire.remove.mockRejectedValueOnce(new Error("offline"));
++  await receive(createFeishuTestEvent({ messageId: "failure", senderOpenId: "ou_sender" }));
++  await vi.advanceTimersByTimeAsync(3000);
++  expect(wire.remove).toHaveBeenCalledTimes(2);
++  expect(wire.events.at(-1)).toBe("1500 clear r-failure");
++});
+diff --git a/extensions/feishu/src/reply-dispatcher.ts b/extensions/feishu/src/reply-dispatcher.ts
+index e0f369a9a..96b5208e7 100644
+--- a/extensions/feishu/src/reply-dispatcher.ts
++++ b/extensions/feishu/src/reply-dispatcher.ts
+@@ -1,5 +1,4 @@
+ import { formatReasoningMessage, resolveHumanDelayConfig } from "openclaw/plugin-sdk/agent-runtime";
+-import { logTypingFailure } from "openclaw/plugin-sdk/channel-feedback";
+ import {
+   isChannelPartialDeliveryError,
+   type ChannelInboundTurnPlan,
+@@ -66,7 +65,7 @@ import {
+ import { FeishuStreamingSession } from "./streaming-card.js";
+ import { queueFeishuStreamingUpdate } from "./streaming-update.js";
+ import { normalizeFeishuTarget, resolveReceiveIdType } from "./targets.js";
+-import { addTypingIndicator, removeTypingIndicator, type TypingIndicatorState } from "./typing.js";
++import { createFeishuTypingCallbacks } from "./typing-lifecycle.js";
+ 
+ function mergeStreamingFinalText(
+   previousText: string,
+@@ -82,10 +81,6 @@ function mergeStreamingFinalText(
+   return `${previousText}\n\n${nextText}`;
+ }
+ 
+-/** Maximum age (ms) for a message to receive a typing indicator reaction.
+- * Messages older than this are likely replays after context compaction. */
+-const TYPING_INDICATOR_MAX_AGE_MS = 2 * 60_000;
+-const MS_EPOCH_MIN = 1_000_000_000_000;
+ const STREAMING_START_FAILURE_BACKOFF_MS = 60_000;
+ const NO_VISIBLE_REPLY_FALLBACK_TEXT =
+   "⚠️ This reply completed without visible content. The turn may have been interrupted; please retry or ask me to recover from recent context.";
+@@ -102,15 +97,6 @@ function isStreamingStartBackedOff(accountId: string): boolean {
+   return true;
+ }
+ 
+-function normalizeEpochMs(timestamp: number | undefined): number | undefined {
+-  if (!Number.isFinite(timestamp) || timestamp === undefined || timestamp <= 0) {
+-    return undefined;
+-  }
+-  // Defensive normalization: some payloads use seconds, others milliseconds.
+-  // Values below 1e12 are treated as epoch-seconds.
+-  return timestamp < MS_EPOCH_MIN ? timestamp * 1000 : timestamp;
+-}
+-
+ type CreateFeishuReplyDispatcherParams = {
+   cfg: ClawdbotConfig;
+   agentId: string;
+@@ -121,6 +107,7 @@ type CreateFeishuReplyDispatcherParams = {
+   allowReasoningPreview?: boolean;
+   replyToMessageId?: string;
+   typingTargetMessageId?: string;
++  typingManaged?: boolean;
+   /** When true, omit reply metadata from visible messages while keeping typing on its target. */
+   skipReplyToInMessages?: boolean;
+   replyInThread?: boolean;
+@@ -176,7 +163,6 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+     accountId,
+   };
+   const account = resolveFeishuRuntimeAccount({ cfg, accountId });
+-  let typingState: TypingIndicatorState | null = null;
+   let cardNote: string | undefined;
+   const { typingCallbacks, responsePrefix, responsePrefixContextProvider, onModelSelected } =
+     createChannelMessageReplyPipeline({
+@@ -184,63 +170,16 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+       agentId,
+       channel: "feishu",
+       accountId,
+-      typing: {
+-        start: async () => {
+-          if (!account.config.typingIndicator) {
+-            return;
+-          }
+-          if (!typingTargetMessageId) {
+-            return;
+-          }
+-          // Skip typing indicator for old messages — likely replays after context
+-          // compaction that would flood users with stale notifications.
+-          const messageCreateTimeMs = normalizeEpochMs(params.messageCreateTimeMs);
+-          if (
+-            messageCreateTimeMs !== undefined &&
+-            Date.now() - messageCreateTimeMs > TYPING_INDICATOR_MAX_AGE_MS
+-          ) {
+-            return;
+-          }
+-          // Feishu reactions persist until explicitly removed, so skip keepalive
+-          // re-adds when a reaction already exists. Re-adding the same emoji
+-          // triggers a new push notification for every call.
+-          if (typingState?.reactionId) {
+-            return;
+-          }
+-          typingState = await addTypingIndicator({
+-            cfg,
+-            messageId: typingTargetMessageId,
+-            accountId,
+-            runtime: params.runtime,
+-          });
+-        },
+-        stop: async () => {
+-          if (!typingState) {
+-            return;
+-          }
+-          await removeTypingIndicator({
+-            cfg,
+-            state: typingState,
+-            accountId,
+-            runtime: params.runtime,
+-          });
+-          typingState = null;
+-        },
+-        onStartError: (err) =>
+-          logTypingFailure({
+-            log: (message) => params.runtime.log(message),
+-            channel: "feishu",
+-            action: "start",
+-            error: err,
+-          }),
+-        onStopError: (err) =>
+-          logTypingFailure({
+-            log: (message) => params.runtime.log(message),
+-            channel: "feishu",
+-            action: "stop",
+-            error: err,
+-          }),
+-      },
++      typingCallbacks:
++        account.config.typingIndicator && !params.typingManaged
++          ? createFeishuTypingCallbacks({
++              cfg,
++              accountId,
++              runtime: params.runtime,
++              messageId: typingTargetMessageId,
++              messageCreateTimeMs: params.messageCreateTimeMs,
++            })
++          : undefined,
+     });
+ 
+   const textChunkLimit = core.channel.text.resolveTextChunkLimit(cfg, "feishu", accountId, {
+@@ -376,7 +315,16 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+     flushStreamingCardUpdate(buildCombinedStreamText(reasoningText, streamText));
+   };
+ 
++  let typingStarted = false;
++  const startTyping = () => {
++    if (!typingStarted) {
++      typingStarted = true;
++      void typingCallbacks?.onReplyStart();
++    }
++  };
++
+   const startStreaming = () => {
++    startTyping();
+     if (
+       !streamingEnabled ||
+       streamingStartPromise ||
+@@ -922,6 +870,7 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+           }
+         } while (pendingStreamingDeliveries.length > 0);
+       } finally {
++        typingStarted = false;
+         typingCallbacks?.onIdle?.();
+       }
+     });
+@@ -1065,10 +1014,11 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+       if (previewStreamingEnabled && renderMode === "card") {
+         startStreaming();
+       }
+-      await typingCallbacks?.onReplyStart?.();
++      startTyping();
+     },
+     onIdle: queueIdleSideEffects,
+     onCleanup: () => {
++      typingStarted = false;
+       typingCallbacks?.onCleanup?.();
+     },
+   };
+@@ -1443,6 +1393,7 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+     delivery,
+     replyOptions: {
+       onPreparedAgentRunStart: () => {
++        startTyping();
+         if (liveCard && !progressClosed) {
+           startStreaming();
+         }
+diff --git a/extensions/feishu/src/typing-lifecycle.ts b/extensions/feishu/src/typing-lifecycle.ts
+new file mode 100644
+index 000000000..0dd0469ea
+--- /dev/null
++++ b/extensions/feishu/src/typing-lifecycle.ts
+@@ -0,0 +1,56 @@
++import { logTypingFailure } from "openclaw/plugin-sdk/channel-feedback";
++import { createTypingCallbacks } from "openclaw/plugin-sdk/channel-outbound";
++import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
++import type { ClawdbotConfig, RuntimeEnv } from "../runtime-api.js";
++import { addTypingIndicator, removeTypingIndicator, type TypingIndicatorState } from "./typing.js";
++
++export function createFeishuTypingCallbacks(params: {
++  cfg: ClawdbotConfig;
++  accountId?: string;
++  runtime?: RuntimeEnv;
++  messageId?: string;
++  messageCreateTimeMs?: number;
++  managed?: boolean;
++  trackTask?: (task: Promise<void>) => void;
++}) {
++  const { cfg, accountId, runtime, messageId, messageCreateTimeMs } = params;
++  if (!messageId) {
++    return;
++  }
++  const created =
++    messageCreateTimeMs && messageCreateTimeMs < 1_000_000_000_000
++      ? messageCreateTimeMs * 1000
++      : messageCreateTimeMs;
++  let state: TypingIndicatorState | undefined;
++  const report = (action: "start" | "stop", error: unknown) =>
++    logTypingFailure({ log: (message) => runtime?.log(message), channel: "feishu", action, error });
++  const settled = params.trackTask ? createDeferred<void>() : undefined;
++  if (settled) {
++    params.trackTask?.(settled.promise);
++  }
++  return createTypingCallbacks({
++    maxDurationMs: params.managed ? 0 : undefined,
++    start: async () => {
++      if (state?.reactionId || (created && created > 0 && Date.now() - created > 120_000)) {
++        return;
++      }
++      state = await addTypingIndicator({ cfg, accountId, runtime, messageId });
++      if (!state.reactionId) {
++        throw new Error("Feishu did not return a typing reaction ID");
++      }
++    },
++    stop: async () => {
++      const previous = state;
++      state = undefined;
++      try {
++        if (previous?.reactionId) {
++          await removeTypingIndicator({ cfg, accountId, runtime, state: previous });
++        }
++      } finally {
++        settled?.resolve();
++      }
++    },
++    onStartError: (error) => report("start", error),
++    onStopError: (error) => report("stop", error),
++  });
++}
+diff --git a/extensions/feishu/src/typing.ts b/extensions/feishu/src/typing.ts
+index 213e24b6b..08872f21c 100644
+--- a/extensions/feishu/src/typing.ts
++++ b/extensions/feishu/src/typing.ts
+@@ -110,13 +110,17 @@ export async function removeTypingIndicator(params: {
+ 
+   const client = createFeishuClient(account);
+ 
+-  await requestTypingReaction(
+-    () =>
+-      client.im.messageReaction.delete({
+-        path: { message_id: state.messageId, reaction_id: state.reactionId! },
+-      }),
+-    "remove",
+-    () => undefined,
+-    runtime,
+-  );
++  const remove = () =>
++    requestTypingReaction(
++      () =>
++        client.im.messageReaction.delete({
++          path: { message_id: state.messageId, reaction_id: state.reactionId! },
++        }),
++      "remove",
++      (response) => !response.code,
++      runtime,
++    );
++  if (!(await remove()) && !(await remove())) {
++    throw new Error("Feishu did not confirm typing reaction removal");
++  }
+ }
