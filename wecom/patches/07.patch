@@ -1,0 +1,123 @@
+diff --git a/src/channel.js b/src/channel.js
+index b31d1df..32436cc 100644
+--- a/src/channel.js
++++ b/src/channel.js
+@@ -11,6 +11,13 @@ import { registerAgentWebhookTarget, deregisterAgentWebhookTarget } from "./agen
+ import { resolveWecomTarget } from "./target.js";
+ import { sendText as sendAgentText, sendMedia as sendAgentMedia, uploadMedia as uploadAgentMedia } from "./agent/api-client.js";
+ import { startWebhookGateway, stopWebhookGateway } from "./webhook/index.js";
++function hasBotCredentials(account) {
++    return Boolean(account.botId?.trim() && account.secret?.trim());
++}
++function isBotWebSocketConnected(accountId) {
++    // The monitor registers the client after successful authentication.
++    return getWeComWebSocket(accountId)?.isConnected === true;
++}
+ /**
+  * 使用 SDK 的 sendMessage 主动发送企业微信消息
+  * 优先 Bot WebSocket，不可用时自动回退到 Agent HTTP API
+@@ -460,18 +467,22 @@ export const wecomPlugin = {
+             lastStopAt: snapshot.lastStopAt ?? null,
+             lastError: snapshot.lastError ?? null,
+         }),
+-        probeAccount: async () => {
++        probeAccount: async ({ account }) => {
++            if (hasBotCredentials(account) && !isBotWebSocketConnected(account.accountId)) {
++                return { ok: false, status: 503, error: "WeCom Bot WebSocket is not connected and authenticated" };
++            }
+             return { ok: true, status: 200 };
+         },
+         buildAccountSnapshot: ({ account, runtime }) => {
+-            const configured = Boolean(account.botId?.trim() &&
+-                account.secret?.trim()) || Boolean(account.agent?.configured);
++            const botConfigured = hasBotCredentials(account);
++            const configured = botConfigured || Boolean(account.agent?.configured);
+             return {
+                 accountId: account.accountId,
+                 name: account.name,
+                 enabled: account.enabled,
+                 configured,
+                 running: runtime?.running ?? false,
++                ...(botConfigured ? { connected: isBotWebSocketConnected(account.accountId) } : {}),
+                 lastStartAt: runtime?.lastStartAt ?? null,
+                 lastStopAt: runtime?.lastStopAt ?? null,
+                 lastError: runtime?.lastError ?? null,
+@@ -530,8 +541,7 @@ export const wecomPlugin = {
+                 }, { once: true });
+             }
+             // ── Bot WebSocket 监听（需要 botId + secret）──────────────────
+-            const hasBotCredentials = Boolean(account.botId?.trim() && account.secret?.trim());
+-            if (hasBotCredentials) {
++            if (hasBotCredentials(account)) {
+                 return monitorWeComProvider({
+                     account,
+                     config: ctx.cfg,
+diff --git a/src/monitor.js b/src/monitor.js
+index 7774717..a33141d 100644
+--- a/src/monitor.js
++++ b/src/monitor.js
+@@ -30,7 +30,7 @@ import { stripReasoningTagsFromText } from "openclaw/plugin-sdk/text-chunking";
+ import { enqueueWeComChatTask } from "./chat-queue.js";
+ import { getDefaultMediaLocalRoots, resolveStateDir } from "./openclaw-compat.js";
+ import { getWeComRuntime } from "./runtime.js";
+-import { setWeComWebSocket, setMessageState, deleteMessageState, setReqIdForChat, warmupReqIdStore, startMessageStateCleanup, stopMessageStateCleanup, cleanupAccount, } from "./state-manager.js";
++import { deleteWeComWebSocket, setWeComWebSocket, setMessageState, deleteMessageState, setReqIdForChat, warmupReqIdStore, startMessageStateCleanup, stopMessageStateCleanup, cleanupAccount, } from "./state-manager.js";
+ import { updateTemplateCardOnEvent, processTemplateCardsIfNeeded, } from "./template-card-manager.js";
+ import { maskTemplateCardBlocks } from "./template-card-parser.js";
+ import { PLUGIN_VERSION } from "./version.js";
+@@ -482,7 +482,7 @@ export async function monitorWeComProvider(options) {
+                 return;
+             cleanedUp = true;
+             stopMessageStateCleanup();
+-            await cleanupAccount(account.accountId);
++            await cleanupAccount(account.accountId, wsClient);
+         };
+         // 处理中止信号（框架 stopChannel 会触发 abort）
+         // resolve() 让 Promise settle → 框架清理 store.tasks/store.aborts
+@@ -504,11 +504,13 @@ export async function monitorWeComProvider(options) {
+         });
+         // 监听认证成功事件
+         wsClient.on("authenticated", () => {
++            if (cleanedUp || abortSignal?.aborted) return;
+             runtime.log?.(`[${account.accountId}] Authentication successful`);
+             setWeComWebSocket(account.accountId, wsClient);
+         });
+         // 监听断开事件
+         wsClient.on("disconnected", (reason) => {
++            deleteWeComWebSocket(account.accountId, wsClient);
+             runtime.log?.(`[${account.accountId}] WebSocket disconnected: ${reason}`);
+         });
+         // 监听被踢下线事件（服务端因新连接建立而主动断开旧连接）
+@@ -541,6 +543,7 @@ export async function monitorWeComProvider(options) {
+         });
+         // 监听重连事件
+         wsClient.on("reconnecting", (attempt) => {
++            deleteWeComWebSocket(account.accountId, wsClient);
+             runtime.log?.(`[${account.accountId}] Reconnecting attempt ${attempt}...`);
+         });
+         // 监听错误事件
+diff --git a/src/state-manager.js b/src/state-manager.js
+index bf911fa..bad2b3b 100644
+--- a/src/state-manager.js
++++ b/src/state-manager.js
+@@ -55,7 +55,9 @@ export function setWeComWebSocket(accountId, client) {
+ /**
+  * 删除指定账户的 WSClient 实例
+  */
+-export function deleteWeComWebSocket(accountId) {
++export function deleteWeComWebSocket(accountId, expectedClient) {
++    if (expectedClient && shared.wsClientInstances.get(accountId) !== expectedClient)
++        return;
+     shared.wsClientInstances.delete(accountId);
+ }
+ // ============================================================================
+@@ -207,7 +209,8 @@ export async function flushReqIdStore(accountId = "default") {
+ /**
+  * 清理指定账户的所有资源
+  */
+-export async function cleanupAccount(accountId) {
++export async function cleanupAccount(accountId, expectedClient) {
++    if (expectedClient && shared.wsClientInstances.get(accountId) !== expectedClient) return;
+     // 1. 断开 WSClient
+     const wsClient = shared.wsClientInstances.get(accountId);
+     if (wsClient) {
