@@ -1,0 +1,106 @@
+diff --git a/extensions/feishu/src/identity-header.ts b/extensions/feishu/src/identity-header.ts
+index a6b18d04c..fa51a91fb 100644
+--- a/extensions/feishu/src/identity-header.ts
++++ b/extensions/feishu/src/identity-header.ts
+@@ -54,18 +54,7 @@ export function resolveCardHeader(
+   };
+ }
+ 
+-export function resolveCardNote(
+-  agentId: string,
+-  identity: OutboundIdentity | undefined,
+-  prefixCtx: { model?: string; provider?: string },
+-): string {
+-  const name = identity?.name?.trim() || agentId;
+-  const parts: string[] = [`Agent: ${name}`];
+-  if (prefixCtx.model) {
+-    parts.push(`Model: ${prefixCtx.model}`);
+-  }
+-  if (prefixCtx.provider) {
+-    parts.push(`Provider: ${prefixCtx.provider}`);
+-  }
+-  return parts.join(" | ");
++export function resolveCardNote(context: { model?: string; modelFull?: string }): string | undefined {
++  const model = (context.modelFull ?? context.model)?.split("/").at(-1)?.trim();
++  return model && !/[<>\r\n]/u.test(model) ? model : undefined;
+ }
+diff --git a/extensions/feishu/src/reply-dispatcher.test.ts b/extensions/feishu/src/reply-dispatcher.test.ts
+index 514e4f9a1..151529a2a 100644
+--- a/extensions/feishu/src/reply-dispatcher.test.ts
++++ b/extensions/feishu/src/reply-dispatcher.test.ts
+@@ -230,7 +230,7 @@ describe("createFeishuReplyDispatcher streaming behavior", () => {
+     await delivery?.finalization;
+     expect(stream(0).credentials).toMatchObject({ httpTimeoutMs: 45_000 });
+     expect(stream(0).closeWithResult).toHaveBeenCalledWith("reply", {
+-      note: "Agent: agent | Model: gpt-5.6-luna | Provider: openai",
++      note: "gpt-5.6-luna",
+     });
+   });
+ 
+@@ -311,7 +311,7 @@ describe("createFeishuReplyDispatcher streaming behavior", () => {
+   }
+ 
+   function expectClosed(text: string, index = 0) {
+-    expect(stream(index).closeWithResult).toHaveBeenCalledWith(text, { note: "Agent: agent" });
++    expect(stream(index).closeWithResult).toHaveBeenCalledWith(text, { note: undefined });
+   }
+ 
+   function accepted(content: string, messageIds: string[]) {
+@@ -517,7 +517,7 @@ describe("createFeishuReplyDispatcher streaming behavior", () => {
+       expect(Buffer.byteLength(content, "utf8")).toBeLessThanOrEqual(30720);
+       const card = JSON.parse(content);
+       expect(card.header.title.content).toBe(name);
+-      expect(card.body.elements[2].content).toBe(`<font color='grey'>Agent: ${name}</font>`);
++      expect(card.body.elements).toHaveLength(1);
+       const markdown = card.body.elements[0].content as string;
+       const prefix = "<at id=ou_peer_bot></at> ```text\n";
+       expect(markdown.startsWith(prefix)).toBe(true);
+@@ -718,7 +718,7 @@ describe("createFeishuReplyDispatcher streaming behavior", () => {
+     expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
+     expect(sendMediaFeishuMock).toHaveBeenCalledOnce();
+     const finalStream = stream(streamingInstances.length - 1);
+-    expect(finalStream.closeWithResult).toHaveBeenCalledWith(finalText, { note: "Agent: agent" });
++    expect(finalStream.closeWithResult).toHaveBeenCalledWith(finalText, { note: undefined });
+     expect(finalStream.discard).not.toHaveBeenCalled();
+     const postTexts = sendMessageFeishuMock.mock.calls.map(
+       ([params]) => requireRecord(params, "post send").text,
+@@ -1804,7 +1804,7 @@ describe("createFeishuReplyDispatcher streaming behavior", () => {
+     close.resolve(visibleClose(text, "om_stream"));
+     await idle;
+     await expect(fallback).resolves.toBe(false);
+-    expect(session.closeWithResult).toHaveBeenCalledWith(text, { note: "Agent: agent" });
++    expect(session.closeWithResult).toHaveBeenCalledWith(text, { note: undefined });
+     expect(sendMessageFeishuMock).not.toHaveBeenCalled();
+   });
+ 
+diff --git a/extensions/feishu/src/reply-dispatcher.ts b/extensions/feishu/src/reply-dispatcher.ts
+index 4a436145b..71d8dffa3 100644
+--- a/extensions/feishu/src/reply-dispatcher.ts
++++ b/extensions/feishu/src/reply-dispatcher.ts
+@@ -390,7 +390,7 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+       streaming = session;
+       try {
+         const cardHeader = resolveCardHeader(agentId, identity);
+-        const cardNote = resolveCardNote(agentId, identity, responsePrefixContextProvider());
++        const cardNote = resolveCardNote(responsePrefixContextProvider());
+         const streamingTarget = sendTarget
+           .replace(/^(feishu|lark):/i, "")
+           .replace(/^(chat|user|group|dm|open_id):/i, "")
+@@ -466,7 +466,7 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+           if (disposition === "discarded") {
+             closed = await streamingToClose.discard();
+           } else {
+-            const finalNote = resolveCardNote(agentId, identity, responsePrefixContextProvider());
++            const finalNote = resolveCardNote(responsePrefixContextProvider());
+             closed = await streamingToClose.closeWithResult(text, { note: finalNote });
+           }
+         } catch (error: unknown) {
+@@ -574,7 +574,7 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
+   }): Promise<FeishuReplyDeliveryResult> => {
+     const header = paramsLocal.useCard ? resolveCardHeader(agentId, identity) : undefined;
+     const note = paramsLocal.useCard
+-      ? resolveCardNote(agentId, identity, responsePrefixContextProvider())
++      ? resolveCardNote(responsePrefixContextProvider())
+       : undefined;
+     const chunkSource = paramsLocal.useCard
+       ? paramsLocal.text
